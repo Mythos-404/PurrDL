@@ -1,0 +1,99 @@
+use directories::{ProjectDirs, UserDirs};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    System,
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    #[default]
+    MinimizeToTray,
+    Quit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppConfig {
+    pub download_dir: PathBuf,
+    pub max_concurrent_downloads: usize,
+    pub default_splits: usize,
+    pub lazy_ramp_up: bool,
+    pub heuristic_max_splits: usize,
+    /// Bytes/sec, 0 = unlimited.
+    pub max_overall_download_limit: u64,
+    /// Bytes/sec, 0 = unlimited.
+    pub max_task_download_limit: u64,
+    pub rpc_enabled: bool,
+    pub rpc_listen_addr: String,
+    pub rpc_secret: String,
+    pub close_action: CloseAction,
+    pub start_minimized: bool,
+    pub theme: ThemePreference,
+    pub user_agent: String,
+    pub proxy: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let download_dir = UserDirs::new()
+            .and_then(|u| u.download_dir().map(|p| p.to_path_buf()))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        Self {
+            download_dir,
+            max_concurrent_downloads: 3,
+            default_splits: 8,
+            lazy_ramp_up: true,
+            heuristic_max_splits: 32,
+            max_overall_download_limit: 0,
+            max_task_download_limit: 0,
+            rpc_enabled: true,
+            rpc_listen_addr: "127.0.0.1:6800".to_string(),
+            rpc_secret: String::new(),
+            close_action: CloseAction::MinimizeToTray,
+            start_minimized: false,
+            theme: ThemePreference::Dark,
+            user_agent: "PurrDL/0.1.0".to_string(),
+            proxy: None,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn default_data_dir() -> PathBuf {
+        ProjectDirs::from("io", "purrdl", "PurrDL")
+            .map(|p| p.data_local_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".purrdl-data"))
+    }
+
+    pub fn default_db_path() -> PathBuf {
+        Self::default_data_dir().join("purrdl.redb")
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 32);
+        self.default_splits = self.default_splits.clamp(1, 32);
+        self.heuristic_max_splits = self.heuristic_max_splits.clamp(2, 32);
+        if self.rpc_listen_addr.trim().is_empty() {
+            self.rpc_listen_addr = "127.0.0.1:6800".to_string();
+        }
+        if self.user_agent.trim().is_empty() {
+            self.user_agent = "PurrDL/0.1.0".to_string();
+        }
+        if let Some(ref p) = self.proxy
+            && p.trim().is_empty()
+        {
+            self.proxy = None;
+        }
+        self
+    }
+}

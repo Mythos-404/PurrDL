@@ -1,0 +1,28 @@
+[package]
+name = "purrdl-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "purrdl"
+path = "src/main.rs"
+
+[dependencies]
+purrdl-core.workspace = true
+purrdl-rpc.workspace = true
+gpui-kit.workspace = true
+tokio.workspace = true
+async-channel.workspace = true
+tray-icon.workspace = true
+single-instance.workspace = true
+open.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

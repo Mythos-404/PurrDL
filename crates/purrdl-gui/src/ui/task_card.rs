@@ -1,0 +1,330 @@
+use crate::app_state::AppServices;
+use crate::format::{format_bytes, format_eta, format_speed};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use purrdl_core::{HeuristicPhase, TaskSnapshot, TaskStatus};
+
+pub fn render_task_card(task: &TaskSnapshot, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let id = task.id.clone();
+    let target_path = task.target_path.clone();
+    let dir_path = task.dir.clone();
+
+    let (status_label, status_color, status_icon) = match task.status {
+        TaskStatus::Active => ("下载中", theme.primary, LucideIcon::Download),
+        TaskStatus::Waiting => ("等待中", theme.warning, LucideIcon::Clock),
+        TaskStatus::Paused => ("已暂停", theme.muted_foreground, LucideIcon::Pause),
+        TaskStatus::Complete => ("已完成", theme.success, LucideIcon::CircleCheck),
+        TaskStatus::Error => ("失败", theme.danger, LucideIcon::CircleAlert),
+        TaskStatus::Removed => ("已移除", theme.muted_foreground, LucideIcon::Trash),
+    };
+
+    let percent = (task.progress * 100.0).clamp(0.0, 100.0);
+    let size_text = match task.total_length {
+        Some(total) => format!(
+            "{} / {} ({:.1}%)",
+            format_bytes(task.completed_length),
+            format_bytes(total),
+            percent
+        ),
+        None => format_bytes(task.completed_length),
+    };
+
+    let primary_btn = match task.status {
+        TaskStatus::Active | TaskStatus::Waiting => {
+            let pid = id.clone();
+            Some(
+                Button::new(SharedString::from(format!("pause-{id}")))
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(LucideIcon::Pause))
+                    .tooltip("暂停")
+                    .on_click(move |_, _, cx| {
+                        let _ = cx.global::<AppServices>().ipc.pause(&pid);
+                    }),
+            )
+        }
+        TaskStatus::Paused | TaskStatus::Error => {
+            let rid = id.clone();
+            Some(
+                Button::new(SharedString::from(format!("resume-{id}")))
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(if task.status == TaskStatus::Error {
+                        LucideIcon::RotateCw
+                    } else {
+                        LucideIcon::Play
+                    }))
+                    .tooltip(if task.status == TaskStatus::Error {
+                        "重试"
+                    } else {
+                        "继续下载"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = cx.global::<AppServices>().ipc.unpause(&rid);
+                    }),
+            )
+        }
+        TaskStatus::Complete => {
+            let open_file_path = target_path.clone();
+            Some(
+                Button::new(SharedString::from(format!("open-file-{id}")))
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(LucideIcon::ExternalLink))
+                    .tooltip("打开文件")
+                    .on_click(move |_, _, _| {
+                        let _ = open::that(&open_file_path);
+                    }),
+            )
+        }
+        TaskStatus::Removed => None,
+    };
+
+    let open_dir_btn = Button::new(SharedString::from(format!("open-dir-{id}")))
+        .ghost()
+        .small()
+        .icon(Icon::new(LucideIcon::FolderOpen))
+        .tooltip("打开所在文件夹")
+        .on_click(move |_, _, _| {
+            let _ = open::that(&dir_path);
+        });
+
+    let remove_id = id.clone();
+    let remove_btn = Button::new(SharedString::from(format!("remove-{id}")))
+        .ghost()
+        .small()
+        .icon(Icon::new(LucideIcon::Trash))
+        .tooltip("移除任务")
+        .on_click(move |_, _, cx| {
+            let _ = cx.global::<AppServices>().ipc.remove(&remove_id, false);
+        });
+
+    div()
+        .v_flex()
+        .w_full()
+        .gap_2()
+        .p_3()
+        .rounded(px(10.0))
+        .bg(theme.secondary.opacity(0.45))
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            Icon::new(status_icon)
+                                .size(px(16.0))
+                                .text_color(status_color),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(task.filename.clone()),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(status_color.opacity(0.16))
+                                .text_xs()
+                                .text_color(status_color)
+                                .child(status_label),
+                        )
+                        .when(task.status == TaskStatus::Active, |el| {
+                            if let Some(ref h) = task.heuristic {
+                                let (badge_text, badge_color) = match h.phase {
+                                    HeuristicPhase::Probing => (
+                                        format!(
+                                            "启发式 · 爬坡 {}/{}",
+                                            h.current_workers, h.max_workers
+                                        ),
+                                        theme.primary,
+                                    ),
+                                    HeuristicPhase::HostLearned => (
+                                        format!(
+                                            "启发式 · 站点记忆 {}/{}",
+                                            h.current_workers, h.max_workers
+                                        ),
+                                        theme.primary,
+                                    ),
+                                    HeuristicPhase::Saturated => (
+                                        format!("启发式 · 饱和锁定 {} 线程", h.current_workers),
+                                        theme.success,
+                                    ),
+                                    HeuristicPhase::RateLimited => (
+                                        format!("启发式 · 429 保护 {} 线程", h.current_workers),
+                                        theme.warning,
+                                    ),
+                                    HeuristicPhase::SpeedCapped => (
+                                        format!("启发式 · 限速锁定 {} 线程", h.current_workers),
+                                        theme.muted_foreground,
+                                    ),
+                                    HeuristicPhase::SingleStream => {
+                                        ("启发式 · 单流极速".to_string(), theme.muted_foreground)
+                                    }
+                                    HeuristicPhase::Fixed => (
+                                        format!("固定 {} 线程", h.current_workers),
+                                        theme.muted_foreground,
+                                    ),
+                                };
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(badge_color.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(badge_color)
+                                        .child(badge_text),
+                                )
+                            } else if task.connections > 0 {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(theme.accent.opacity(0.5))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{} 线程", task.connections)),
+                                )
+                            } else {
+                                el
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .when_some(primary_btn, |el, btn| el.child(btn))
+                        .child(open_dir_btn)
+                        .child(remove_btn),
+                ),
+        )
+        .child(render_segment_progress_bar(task, status_color, cx))
+        .child(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(size_text)
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_3()
+                        .when(task.status == TaskStatus::Active, |el| {
+                            el.child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(theme.primary)
+                                    .child(format!("↓ {}", format_speed(task.download_speed))),
+                            )
+                            .child(format!("剩余 {}", format_eta(task.eta_secs)))
+                        })
+                        .when_some(task.error_message.clone(), |el, msg| {
+                            el.child(
+                                div()
+                                    .text_color(theme.danger)
+                                    .max_w(px(420.0))
+                                    .truncate()
+                                    .child(msg),
+                            )
+                        })
+                        .when(task.status == TaskStatus::Complete, |el| {
+                            el.child(
+                                div()
+                                    .max_w(px(360.0))
+                                    .truncate()
+                                    .child(task.dir.to_string_lossy().to_string()),
+                            )
+                        }),
+                ),
+        )
+}
+
+fn render_segment_progress_bar(
+    task: &TaskSnapshot,
+    fill_color: Hsla,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let track_bg = theme.muted;
+
+    if let Some(total) = task.total_length
+        && total > 0
+        && task.segments.len() > 1
+        && task.status != TaskStatus::Complete
+    {
+        let total_f = total as f32;
+        let mut bar = div()
+            .h_flex()
+            .w_full()
+            .h(px(7.0))
+            .rounded(px(4.0))
+            .bg(track_bg)
+            .overflow_hidden()
+            .gap(px(1.0));
+
+        for seg in &task.segments {
+            let seg_total = seg.total();
+            if seg_total == 0 {
+                continue;
+            }
+            let seg_weight = (seg_total as f32 / total_f).max(0.01);
+            let seg_fill = (seg.completed() as f32 / seg_total as f32).clamp(0.0, 1.0);
+
+            bar = bar.child(
+                div()
+                    .h_full()
+                    .flex_basis(relative(seg_weight))
+                    .flex_grow(1.0)
+                    .bg(track_bg)
+                    .overflow_hidden()
+                    .child(div().h_full().w(relative(seg_fill)).bg(fill_color)),
+            );
+        }
+
+        bar.into_any_element()
+    } else {
+        let pct = task.progress.clamp(0.0, 1.0);
+        div()
+            .w_full()
+            .h(px(7.0))
+            .rounded(px(4.0))
+            .bg(track_bg)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(pct))
+                    .bg(fill_color)
+                    .rounded(px(4.0)),
+            )
+            .into_any_element()
+    }
+}

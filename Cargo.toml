@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/purrdl-core",
+    "crates/purrdl-rpc",
+    "crates/purrdl-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["PurrDL Contributors"]
+
+[workspace.dependencies]
+purrdl-core = { path = "crates/purrdl-core" }
+purrdl-rpc = { path = "crates/purrdl-rpc" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "socks", "system-proxy"] }
+axum = { version = "0.8", features = ["ws", "json"] }
+tower-http = { version = "0.6", features = ["cors"] }
+async-channel = "2"
+futures-util = "0.3"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+redb = "2"
+governor = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6"
+url = "2"
+percent-encoding = "2"
+rand = "0.8"
+open = "5"
+tray-icon = "0.27"
+single-instance = "0.3"
+gpui-kit = { version = "0.11", default-features = false, features = ["component", "assets"] }
+
+# Dev / test dependencies
+sha2 = "0.10"
+tempfile = "3"
+tokio-tungstenite = "0.26"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"
+
+# Keep the core download engine at maximum throughput optimization.
+[profile.release.package.purrdl-core]
+opt-level = 3

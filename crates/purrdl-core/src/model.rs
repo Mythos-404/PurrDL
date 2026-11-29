@@ -1,0 +1,293 @@
+use crate::config::AppConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 16-character lowercase hex identifier (100% compatible with Aria2 GID format).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TaskId(pub String);
+
+impl TaskId {
+    pub fn generate() -> Self {
+        let value: u64 = rand::random();
+        Self(format!("{value:016x}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for TaskId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for TaskId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskStatus {
+    Active,
+    Waiting,
+    Paused,
+    Complete,
+    Error,
+    Removed,
+}
+
+impl TaskStatus {
+    pub fn aria2_name(self) -> &'static str {
+        match self {
+            TaskStatus::Active => "active",
+            TaskStatus::Waiting => "waiting",
+            TaskStatus::Paused => "paused",
+            TaskStatus::Complete => "complete",
+            TaskStatus::Error => "error",
+            TaskStatus::Removed => "removed",
+        }
+    }
+
+    pub fn is_stopped(self) -> bool {
+        matches!(
+            self,
+            TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed
+        )
+    }
+}
+
+/// Inclusive byte range `[start, end]` tracked by a download worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Segment {
+    pub id: u32,
+    pub start: u64,
+    /// Next byte offset to download. When `current > end`, the segment is complete.
+    pub current: u64,
+    pub end: u64,
+}
+
+impl Segment {
+    pub fn new(id: u32, start: u64, end: u64) -> Self {
+        Self {
+            id,
+            start,
+            current: start,
+            end,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        if self.end >= self.start {
+            self.end - self.start + 1
+        } else {
+            0
+        }
+    }
+
+    pub fn completed(&self) -> u64 {
+        self.current.saturating_sub(self.start).min(self.total())
+    }
+
+    pub fn remaining(&self) -> u64 {
+        if self.current > self.end {
+            0
+        } else {
+            self.end - self.current + 1
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.current > self.end
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HeuristicPhase {
+    #[default]
+    Probing,
+    HostLearned,
+    Saturated,
+    RateLimited,
+    SpeedCapped,
+    SingleStream,
+    Fixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HeuristicInfo {
+    pub enabled: bool,
+    pub phase: HeuristicPhase,
+    pub current_workers: usize,
+    pub max_workers: usize,
+    pub host_learned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostProfile {
+    pub host: String,
+    pub optimal_splits: usize,
+    pub rate_limit_cap: Option<usize>,
+    pub peak_bps: u64,
+    pub samples: u32,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskOptions {
+    pub dir: Option<PathBuf>,
+    pub out: Option<String>,
+    pub splits: Option<usize>,
+    /// `None` inherits `AppConfig::lazy_ramp_up`.
+    pub heuristic_override: Option<bool>,
+    pub headers: BTreeMap<String, String>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub proxy: Option<String>,
+    /// Bytes/sec (`None` inherits global default, `Some(0)` = unlimited).
+    pub max_download_limit: Option<u64>,
+    pub pause_on_add: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: TaskId,
+    pub urls: Vec<String>,
+    pub dir: PathBuf,
+    pub filename: String,
+    pub status: TaskStatus,
+    pub total_length: Option<u64>,
+    pub completed_length: u64,
+    pub supports_range: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub segments: Vec<Segment>,
+    pub options: TaskOptions,
+    pub error_message: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl TaskRecord {
+    pub fn target_path(&self) -> PathBuf {
+        self.dir.join(&self.filename)
+    }
+
+    pub fn temp_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.purrdl", self.filename))
+    }
+
+    pub fn primary_url(&self) -> &str {
+        self.urls.first().map(|s| s.as_str()).unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    pub id: TaskId,
+    pub urls: Vec<String>,
+    pub dir: PathBuf,
+    pub filename: String,
+    pub target_path: PathBuf,
+    pub status: TaskStatus,
+    pub total_length: Option<u64>,
+    pub completed_length: u64,
+    pub download_speed: u64,
+    pub connections: usize,
+    pub eta_secs: Option<u64>,
+    pub progress: f32,
+    pub supports_range: bool,
+    pub segments: Vec<Segment>,
+    #[serde(default)]
+    pub heuristic: Option<HeuristicInfo>,
+    pub error_message: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl TaskSnapshot {
+    pub fn from_record(
+        record: &TaskRecord,
+        download_speed: u64,
+        connections: usize,
+        heuristic: Option<HeuristicInfo>,
+    ) -> Self {
+        let progress = match record.total_length {
+            Some(total) if total > 0 => {
+                (record.completed_length as f64 / total as f64).clamp(0.0, 1.0) as f32
+            }
+            Some(0) if record.status == TaskStatus::Complete => 1.0,
+            _ if record.status == TaskStatus::Complete => 1.0,
+            _ => 0.0,
+        };
+
+        let eta_secs = match (record.total_length, download_speed) {
+            (Some(total), speed) if speed > 0 && total > record.completed_length => {
+                Some((total - record.completed_length) / speed)
+            }
+            _ => None,
+        };
+
+        Self {
+            id: record.id.clone(),
+            urls: record.urls.clone(),
+            dir: record.dir.clone(),
+            filename: record.filename.clone(),
+            target_path: record.target_path(),
+            status: record.status,
+            total_length: record.total_length,
+            completed_length: record.completed_length,
+            download_speed,
+            connections,
+            eta_secs,
+            progress,
+            supports_range: record.supports_range,
+            segments: record.segments.clone(),
+            heuristic,
+            error_message: record.error_message.clone(),
+            created_at_ms: record.created_at_ms,
+            updated_at_ms: record.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobalStats {
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    pub num_active: usize,
+    pub num_waiting: usize,
+    pub num_stopped: usize,
+    pub num_stopped_total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub tasks: Vec<TaskSnapshot>,
+    pub stats: GlobalStats,
+    pub config: AppConfig,
+    #[serde(default)]
+    pub learned_hosts: usize,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

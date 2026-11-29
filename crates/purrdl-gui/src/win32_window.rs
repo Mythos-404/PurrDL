@@ -1,0 +1,220 @@
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const SW_HIDE: i32 = 0;
+const SW_SHOWNORMAL: i32 = 1;
+const HWND_TOPMOST: *mut c_void = (-1isize) as *mut c_void;
+const HWND_NOTOPMOST: *mut c_void = (-2isize) as *mut c_void;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+
+static CACHED_HWND: AtomicUsize = AtomicUsize::new(0);
+static CACHED_HICON: OnceLock<usize> = OnceLock::new();
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct IconInfo {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: *mut c_void,
+    hbm_color: *mut c_void,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn IsWindow(hwnd: *mut c_void) -> i32;
+    fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: *mut c_void,
+        hwnd_insert_after: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn BringWindowToTop(hwnd: *mut c_void) -> i32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn CreateIconIndirect(piconinfo: *const IconInfo) -> *mut c_void;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateDIBSection(
+        hdc: *mut c_void,
+        pbmi: *const BitmapInfoHeader,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: *mut c_void,
+        offset: u32,
+    ) -> *mut c_void;
+    fn CreateBitmap(
+        n_width: i32,
+        n_height: i32,
+        n_planes: u32,
+        n_bit_count: u32,
+        lp_bits: *const c_void,
+    ) -> *mut c_void;
+    fn DeleteObject(ho: *mut c_void) -> i32;
+}
+
+fn cached_hicon() -> *mut c_void {
+    let raw = *CACHED_HICON.get_or_init(|| create_purrdl_hicon() as usize);
+    raw as *mut c_void
+}
+
+fn create_purrdl_hicon() -> *mut c_void {
+    let (rgba, w, h) = crate::tray::purrdl_icon_rgba();
+    let bmi = BitmapInfoHeader {
+        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        bi_width: w as i32,
+        bi_height: -(h as i32), // top-down DIB
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: BI_RGB,
+        bi_size_image: 0,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        let hbm_color = CreateDIBSection(
+            std::ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hbm_color.is_null() || bits_ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let bgra = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
+        for (dst, src) in bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0.iter())
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        let hbm_mask = CreateBitmap(w as i32, h as i32, 1, 1, std::ptr::null());
+        let info = IconInfo {
+            f_icon: 1,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            hbm_mask,
+            hbm_color,
+        };
+        let hicon = CreateIconIndirect(&info);
+        DeleteObject(hbm_color);
+        if !hbm_mask.is_null() {
+            DeleteObject(hbm_mask);
+        }
+        hicon
+    }
+}
+
+fn find_purrdl_hwnd() -> *mut c_void {
+    let cached = CACHED_HWND.load(Ordering::Relaxed) as *mut c_void;
+    if !cached.is_null() && unsafe { IsWindow(cached) != 0 } {
+        return cached;
+    }
+
+    struct SearchCtx {
+        pid: u32,
+        found: *mut c_void,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        let mut win_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        if win_pid == ctx.pid {
+            let mut buf = [0u16; 64];
+            let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "PurrDL" {
+                ctx.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        pid: std::process::id(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(enum_proc, (&mut ctx as *mut SearchCtx) as isize);
+    }
+    if !ctx.found.is_null() {
+        CACHED_HWND.store(ctx.found as usize, Ordering::Relaxed);
+    }
+    ctx.found
+}
+
+pub fn hide_purrdl_window() -> bool {
+    let hwnd = find_purrdl_hwnd();
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    true
+}
+
+pub fn bring_purrdl_window_to_front() {
+    let hwnd = find_purrdl_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let hicon = cached_hicon();
+        if !hicon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon as isize);
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
