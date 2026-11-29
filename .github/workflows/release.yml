@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Release (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Locate Windows SDK fxc.exe for GPUI shader compilation
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($fxc) {
+            Write-Output "Found fxc.exe at: $fxc"
+            "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Warning "fxc.exe not found under default Windows Kits path; relying on PATH/registry lookup."
+          }
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release -p purrdl-gui --locked
+
+      - name: Package portable archive and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $target = "x86_64-pc-windows-msvc"
+          $bundleName = "purrdl-$tag-$target"
+          $stageDir = Join-Path "dist" $bundleName
+          $zipPath = Join-Path "dist" "$bundleName.zip"
+          $checksumPath = Join-Path "dist" "SHA256SUMS.txt"
+
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -Path "target\release\purrdl.exe" -Destination $stageDir
+          Copy-Item -Path "README.md", "README.en.md", "LICENSE" -Destination $stageDir
+
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          $exeHash = (Get-FileHash -Path "target\release\purrdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  $bundleName.zip"
+            "$exeHash  purrdl.exe"
+          ) | Set-Content -Path $checksumPath -Encoding ascii
+
+          $exeMb = [math]::Round((Get-Item "target\release\purrdl.exe").Length / 1MB, 2)
+          $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+
+          @(
+            "### PurrDL Release Artifacts (``$tag``)"
+            ""
+            "| Artifact | Size | SHA256 |"
+            "| :--- | ---: | :--- |"
+            "| ``purrdl.exe`` | $exeMb MB | ``$exeHash`` |"
+            "| ``$bundleName.zip`` | $zipMb MB | ``$zipHash`` |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CHECKSUM_PATH=$checksumPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $isPrerelease = ($tag -match '-(alpha|beta|rc)')
+          "IS_PRERELEASE=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload workflow artifact (manual dispatch)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: purrdl-windows-x64
+          path: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.CHECKSUM_PATH }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ env.IS_PRERELEASE == 'true' }}
+          generate_release_notes: true
+          files: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.CHECKSUM_PATH }}
