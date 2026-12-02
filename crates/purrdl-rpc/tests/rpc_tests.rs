@@ -161,3 +161,126 @@ async fn aria2_jsonrpc_http_post_get_auth_and_multicall() {
     server.stop();
     engine.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aria2_bittorrent_magnet_and_add_torrent() {
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new().unwrap();
+    let engine = EngineHandle::start(
+        tmp.path().join("rpc-bt.redb"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+
+    let pushed_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pushed_clone = Arc::clone(&pushed_ids);
+    let server = RpcServerHandle::start_with_push_hook(
+        "127.0.0.1:0",
+        engine.clone(),
+        None,
+        Some(Arc::new(move |gid| {
+            pushed_clone.lock().unwrap().push(gid.to_string());
+        })),
+    )
+    .await
+    .unwrap();
+    let endpoint = format!("http://{}/jsonrpc", server.local_addr);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Add magnet link paused via aria2.addUri
+    let mag_res = post_json(
+        &client,
+        &endpoint,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "bt-1",
+            "method": "aria2.addUri",
+            "params": [
+                ["magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&dn=SampleISO"],
+                { "pause": "true" }
+            ]
+        }),
+    )
+    .await;
+    let mag_gid = mag_res["result"].as_str().expect("magnet GID");
+    let mag_status = post_json(
+        &client,
+        &endpoint,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "bt-2",
+            "method": "aria2.tellStatus",
+            "params": [mag_gid]
+        }),
+    )
+    .await;
+    assert_eq!(
+        mag_status["result"]["infoHash"],
+        "cab507494d02ebb1178b38f2e9d7be299c86b862"
+    );
+    assert_eq!(
+        mag_status["result"]["bittorrent"]["info"]["name"],
+        "SampleISO"
+    );
+
+    // 2. Add valid .torrent via aria2.addTorrent (paused)
+    let mut torrent = Vec::new();
+    torrent.extend_from_slice(
+        b"d4:infod6:lengthi4096e4:name10:sample.iso12:piece lengthi16384e6:pieces20:",
+    );
+    torrent.extend_from_slice(&[0x11; 20]);
+    torrent.extend_from_slice(b"ee");
+    let torrent_b64 = base64::engine::general_purpose::STANDARD.encode(&torrent);
+
+    let tor_res = post_json(
+        &client,
+        &endpoint,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "bt-3",
+            "method": "aria2.addTorrent",
+            "params": [torrent_b64, [], { "pause": "true" }]
+        }),
+    )
+    .await;
+    let tor_gid = tor_res["result"].as_str().expect("torrent GID");
+    let tor_status = post_json(
+        &client,
+        &endpoint,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "bt-4",
+            "method": "aria2.tellStatus",
+            "params": [tor_gid]
+        }),
+    )
+    .await;
+    assert_eq!(tor_status["result"]["totalLength"], "4096");
+    assert_eq!(
+        tor_status["result"]["bittorrent"]["info"]["name"],
+        "sample.iso"
+    );
+
+    // 3. Invalid base64 returns JSON-RPC invalid params error
+    let bad = post_json(
+        &client,
+        &endpoint,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "bt-5",
+            "method": "aria2.addTorrent",
+            "params": ["!!!not-base64!!!"]
+        }),
+    )
+    .await;
+    assert_eq!(bad["error"]["code"], -32602);
+
+    let recorded = pushed_ids.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], mag_gid);
+    assert_eq!(recorded[1], tor_gid);
+
+    server.stop();
+    engine.shutdown();
+}

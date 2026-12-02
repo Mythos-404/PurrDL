@@ -4,11 +4,13 @@ use crate::mapper::{
     task_to_aria2_status,
 };
 use crate::protocol::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
+use base64::Engine as _;
 use purrdl_core::{EngineHandle, TaskId, TaskOptions, TaskSnapshot};
 use serde_json::{Value, json};
 
 pub const SUPPORTED_METHODS: &[&str] = &[
     "aria2.addUri",
+    "aria2.addTorrent",
     "aria2.remove",
     "aria2.forceRemove",
     "aria2.pause",
@@ -32,9 +34,19 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "system.listMethods",
 ];
 
+pub type RpcPushCallback = dyn Fn(TaskId) + Send + Sync;
+
 pub fn dispatch_request(engine: &EngineHandle, req: JsonRpcRequest) -> JsonRpcResponse {
+    dispatch_request_with_hook(engine, req, None)
+}
+
+pub fn dispatch_request_with_hook(
+    engine: &EngineHandle,
+    req: JsonRpcRequest,
+    on_push: Option<&RpcPushCallback>,
+) -> JsonRpcResponse {
     let id = req.id.clone().unwrap_or(Value::Null);
-    match dispatch_inner(engine, &req.method, &req.params) {
+    match dispatch_inner(engine, &req.method, &req.params, on_push) {
         Ok(result) => JsonRpcResponse::ok(id, result),
         Err(err) => JsonRpcResponse::err(id, err),
     }
@@ -44,6 +56,7 @@ fn dispatch_inner(
     engine: &EngineHandle,
     method: &str,
     raw_params: &[Value],
+    on_push: Option<&RpcPushCallback>,
 ) -> Result<Value, JsonRpcError> {
     // `system.*` methods do not carry a top-level Aria2 token parameter.
     match method {
@@ -56,7 +69,7 @@ fn dispatch_inner(
             ));
         }
         "system.multicall" => {
-            return handle_multicall(engine, raw_params);
+            return handle_multicall(engine, raw_params, on_push);
         }
         _ => {}
     }
@@ -65,7 +78,8 @@ fn dispatch_inner(
     let params = verify_and_strip_token(&secret, raw_params)?;
 
     match method {
-        "aria2.addUri" => handle_add_uri(engine, params),
+        "aria2.addUri" => handle_add_uri(engine, params, on_push),
+        "aria2.addTorrent" => handle_add_torrent(engine, params, on_push),
         "aria2.tellStatus" => handle_tell_status(engine, params),
         "aria2.tellActive" => {
             let keys = parse_keys_param(params.first());
@@ -134,6 +148,8 @@ fn dispatch_inner(
             "version": "1.37.0",
             "enabledFeatures": [
                 "Async DNS",
+                "BitTorrent",
+                "DHT",
                 "GZip",
                 "HTTPS",
                 "Message Digest",
@@ -147,7 +163,11 @@ fn dispatch_inner(
     }
 }
 
-fn handle_multicall(engine: &EngineHandle, raw_params: &[Value]) -> Result<Value, JsonRpcError> {
+fn handle_multicall(
+    engine: &EngineHandle,
+    raw_params: &[Value],
+    on_push: Option<&RpcPushCallback>,
+) -> Result<Value, JsonRpcError> {
     let Some(Value::Array(calls)) = raw_params.first() else {
         return Err(JsonRpcError::invalid_params(
             "system.multicall expects an array of call objects",
@@ -170,7 +190,7 @@ fn handle_multicall(engine: &EngineHandle, raw_params: &[Value]) -> Result<Value
             .cloned()
             .unwrap_or_default();
 
-        match dispatch_inner(engine, method, &sub_params) {
+        match dispatch_inner(engine, method, &sub_params, on_push) {
             // Aria2 / XML-RPC multicall wraps each successful return value in a 1-element array!
             Ok(val) => results.push(Value::Array(vec![val])),
             Err(err) => results.push(json!({
@@ -183,7 +203,11 @@ fn handle_multicall(engine: &EngineHandle, raw_params: &[Value]) -> Result<Value
     Ok(Value::Array(results))
 }
 
-fn handle_add_uri(engine: &EngineHandle, params: &[Value]) -> Result<Value, JsonRpcError> {
+fn handle_add_uri(
+    engine: &EngineHandle,
+    params: &[Value],
+    on_push: Option<&RpcPushCallback>,
+) -> Result<Value, JsonRpcError> {
     let Some(Value::Array(uris_val)) = params.first() else {
         return Err(JsonRpcError::invalid_params(
             "first argument must be an array of URIs",
@@ -206,6 +230,44 @@ fn handle_add_uri(engine: &EngineHandle, params: &[Value]) -> Result<Value, Json
     let gid = engine
         .add_uri(uris, options)
         .map_err(|e| JsonRpcError::internal(e.to_string()))?;
+    if let Some(cb) = on_push {
+        cb(gid.clone());
+    }
+    Ok(json!(gid.as_str()))
+}
+
+fn handle_add_torrent(
+    engine: &EngineHandle,
+    params: &[Value],
+    on_push: Option<&RpcPushCallback>,
+) -> Result<Value, JsonRpcError> {
+    let Some(b64_raw) = params.first().and_then(|v| v.as_str()) else {
+        return Err(JsonRpcError::invalid_params(
+            "first argument must be a base64-encoded .torrent string",
+        ));
+    };
+
+    let compact: String = b64_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&compact))
+        .map_err(|e| JsonRpcError::invalid_params(format!("invalid base64 torrent: {e}")))?;
+
+    // Aria2 signature is `addTorrent(torrent, [uris], [options], [position])`.
+    // Also accept options in slot 1 if a caller omitted the optional `uris` array.
+    let options = match (params.get(2), params.get(1)) {
+        (Some(Value::Object(map)), _) | (_, Some(Value::Object(map))) => {
+            parse_aria2_task_options(map)
+        }
+        _ => TaskOptions::default(),
+    };
+
+    let gid = engine
+        .add_torrent(bytes, options)
+        .map_err(|e| JsonRpcError::internal(e.to_string()))?;
+    if let Some(cb) = on_push {
+        cb(gid.clone());
+    }
     Ok(json!(gid.as_str()))
 }
 

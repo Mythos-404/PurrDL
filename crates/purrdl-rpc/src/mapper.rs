@@ -25,6 +25,9 @@ pub fn task_to_aria2_status(task: &TaskSnapshot, keys: Option<&[String]>) -> Val
         "uris": uris,
     });
 
+    let upload_length = task.bt.as_ref().map(|b| b.uploaded_bytes).unwrap_or(0);
+    let upload_speed = task.bt.as_ref().map(|b| b.upload_speed).unwrap_or(0);
+
     let mut obj = Map::new();
     obj.insert("gid".into(), json!(task.id.as_str()));
     obj.insert("status".into(), json!(task.status.aria2_name()));
@@ -33,12 +36,12 @@ pub fn task_to_aria2_status(task: &TaskSnapshot, keys: Option<&[String]>) -> Val
         "completedLength".into(),
         json!(task.completed_length.to_string()),
     );
-    obj.insert("uploadLength".into(), json!("0"));
+    obj.insert("uploadLength".into(), json!(upload_length.to_string()));
     obj.insert(
         "downloadSpeed".into(),
         json!(task.download_speed.to_string()),
     );
-    obj.insert("uploadSpeed".into(), json!("0"));
+    obj.insert("uploadSpeed".into(), json!(upload_speed.to_string()));
     obj.insert("connections".into(), json!(task.connections.to_string()));
     obj.insert("dir".into(), json!(task.dir.to_string_lossy()));
     obj.insert("files".into(), Value::Array(vec![file_obj]));
@@ -47,6 +50,25 @@ pub fn task_to_aria2_status(task: &TaskSnapshot, keys: Option<&[String]>) -> Val
         json!(task.segments.len().max(1).to_string()),
     );
     obj.insert("pieceLength".into(), json!("1048576"));
+
+    if let Some(ref bt) = task.bt {
+        if !bt.info_hash.is_empty() {
+            obj.insert("infoHash".into(), json!(bt.info_hash));
+        }
+        obj.insert("numSeeders".into(), json!(bt.seeders.to_string()));
+        obj.insert(
+            "seeder".into(),
+            json!(if bt.seeding { "true" } else { "false" }),
+        );
+        obj.insert(
+            "bittorrent".into(),
+            json!({
+                "info": {
+                    "name": task.filename,
+                }
+            }),
+        );
+    }
 
     if task.status == TaskStatus::Error {
         obj.insert("errorCode".into(), json!("1"));
@@ -83,6 +105,9 @@ pub fn config_to_aria2_options(cfg: &AppConfig) -> Value {
         "max-connection-per-server": cfg.default_splits.to_string(),
         "max-overall-download-limit": cfg.max_overall_download_limit.to_string(),
         "max-download-limit": cfg.max_task_download_limit.to_string(),
+        "max-overall-upload-limit": cfg.bt_max_upload_limit.to_string(),
+        "enable-dht": if cfg.bt_enable_dht { "true" } else { "false" },
+        "listen-port": cfg.bt_listen_port.to_string(),
         "user-agent": cfg.user_agent,
         "all-proxy": cfg.proxy.clone().unwrap_or_default(),
     })
@@ -167,6 +192,20 @@ pub fn apply_aria2_global_options(cfg: &mut AppConfig, map: &Map<String, Value>)
     }
     if let Some(limit) = str_opt(map, "max-download-limit").and_then(|s| parse_aria2_size(&s)) {
         cfg.max_task_download_limit = limit;
+    }
+    if let Some(limit) = str_opt(map, "max-overall-upload-limit").and_then(|s| parse_aria2_size(&s))
+    {
+        cfg.bt_max_upload_limit = limit;
+    }
+    if let Some(dht_val) = map.get("enable-dht") {
+        cfg.bt_enable_dht = match dht_val {
+            Value::Bool(b) => *b,
+            Value::String(s) => s.eq_ignore_ascii_case("true"),
+            _ => cfg.bt_enable_dht,
+        };
+    }
+    if let Some(port) = str_opt(map, "listen-port").and_then(|s| s.parse::<u16>().ok()) {
+        cfg.bt_listen_port = port;
     }
     if let Some(ua) = str_opt(map, "user-agent") {
         cfg.user_agent = ua;
