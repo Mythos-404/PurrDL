@@ -1,13 +1,20 @@
+use crate::notify::NotifyClickAction;
 use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
     NewDownload,
     PauseAll,
     ResumeAll,
+    Notify {
+        title: String,
+        body: String,
+        is_error: bool,
+        click_action: NotifyClickAction,
+    },
     Quit,
 }
 

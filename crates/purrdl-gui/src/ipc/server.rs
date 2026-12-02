@@ -209,20 +209,37 @@ fn dispatch_ipc_request(
         IpcRequest::UpdateConfig {
             config,
             restart_rpc,
-        } => match engine.update_config(*config) {
-            Ok(()) => {
-                if restart_rpc {
-                    callbacks.restart_rpc_server();
-                    let _ = ui_push_tx.send(IpcPush::RpcStatus(callbacks.rpc_status_text()));
+        } => {
+            let auto_start = config.auto_start;
+            match engine.update_config(*config) {
+                Ok(()) => {
+                    callbacks.sync_autostart(auto_start);
+                    if restart_rpc {
+                        callbacks.restart_rpc_server();
+                        let _ = ui_push_tx.send(IpcPush::RpcStatus(callbacks.rpc_status_text()));
+                    }
+                    IpcReply::Ok
                 }
-                IpcReply::Ok
+                Err(e) => IpcReply::Error(e.to_string()),
             }
-            Err(e) => IpcReply::Error(e.to_string()),
-        },
+        }
         IpcRequest::AddUri { urls, options } => match engine.add_uri(urls, *options) {
             Ok(id) => IpcReply::TaskId(id),
             Err(e) => IpcReply::Error(e.to_string()),
         },
+        IpcRequest::AddTorrent {
+            torrent_base64,
+            options,
+        } => {
+            use base64::Engine as _;
+            match base64::engine::general_purpose::STANDARD.decode(torrent_base64.trim()) {
+                Ok(bytes) => match engine.add_torrent(bytes, *options) {
+                    Ok(id) => IpcReply::TaskId(id),
+                    Err(e) => IpcReply::Error(e.to_string()),
+                },
+                Err(e) => IpcReply::Error(format!("invalid base64 torrent: {e}")),
+            }
+        }
         IpcRequest::Pause { id } => match engine.pause(&id) {
             Ok(()) => IpcReply::Ok,
             Err(e) => IpcReply::Error(e.to_string()),

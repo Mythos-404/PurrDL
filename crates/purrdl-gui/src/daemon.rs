@@ -1,8 +1,11 @@
 //! Headless background daemon (`purrdl.exe` without `--ui`).
 
+use crate::autostart;
+use crate::format::format_bytes;
 use crate::ipc::{DaemonCallbacks, ENV_IPC_PORT, ENV_IPC_TOKEN, IpcPush, IpcServerHandle};
+use crate::notify::{self, NotifyClickAction};
 use crate::tray::{TrayCommand, init_tray_icon};
-use purrdl_core::{AppConfig, EngineHandle};
+use purrdl_core::{AppConfig, EngineEvent, EngineHandle, TaskId};
 use purrdl_rpc::RpcServerHandle;
 use single_instance::SingleInstance;
 use std::io::Write;
@@ -45,11 +48,35 @@ impl DaemonContext {
             wake();
         });
 
-        let result = self.tokio_rt.block_on(RpcServerHandle::start(
-            &listen_addr,
-            engine,
-            Some(on_wakeup),
-        ));
+        let push_engine = self.engine.clone();
+        let push_cmd_tx = self.cmd_tx.clone();
+        let push_wake = Arc::clone(&self.wake_loop);
+        let on_push: Arc<dyn Fn(TaskId) + Send + Sync> = Arc::new(move |gid: TaskId| {
+            if !push_engine.get_config().notify_on_rpc_push {
+                return;
+            }
+            let name = push_engine
+                .get_task(&gid)
+                .map(|t| t.filename)
+                .unwrap_or_else(|| gid.to_string());
+            let (title, body) = notify::format_rpc_push_notification(&name);
+            let _ = push_cmd_tx.try_send(TrayCommand::Notify {
+                title,
+                body,
+                is_error: false,
+                click_action: NotifyClickAction::ShowWindow,
+            });
+            push_wake();
+        });
+
+        let result = self
+            .tokio_rt
+            .block_on(RpcServerHandle::start_with_push_hook(
+                &listen_addr,
+                engine,
+                Some(on_wakeup),
+                Some(on_push),
+            ));
 
         match result {
             Ok(handle) => {
@@ -90,6 +117,12 @@ impl DaemonCallbacks for DaemonContext {
 
     fn restart_rpc_server(&self) {
         self.restart_rpc_server_inner();
+    }
+
+    fn sync_autostart(&self, enabled: bool) {
+        if let Err(err) = autostart::sync_autostart(enabled) {
+            tracing::warn!(enabled, "failed to sync Windows auto-start: {err}");
+        }
     }
 
     fn request_daemon_shutdown(&self) {
@@ -136,6 +169,12 @@ pub fn run_daemon(force_minimized: bool) {
 
     ctx.restart_rpc_server_inner();
 
+    if engine.get_config().auto_start
+        && let Err(err) = autostart::sync_autostart(true)
+    {
+        tracing::warn!("failed to refresh Windows auto-start entry: {err}");
+    }
+
     let ipc_server = tokio_rt
         .block_on(IpcServerHandle::start(
             engine.clone(),
@@ -148,7 +187,9 @@ pub fn run_daemon(force_minimized: bool) {
         "PurrDL background daemon ready (headless mode)"
     );
 
-    let _tray_icon = init_tray_icon(cmd_tx, Arc::clone(&wake_loop));
+    let _tray_icon = init_tray_icon(cmd_tx.clone(), Arc::clone(&wake_loop));
+    notify::install_click_handler(cmd_tx.clone(), Arc::clone(&wake_loop));
+    spawn_notification_listener(&tokio_rt, engine.clone(), cmd_tx, Arc::clone(&wake_loop));
 
     let mut ui_child: Option<Child> = None;
     let start_minimized = force_minimized || engine.get_config().start_minimized;
@@ -173,6 +214,15 @@ pub fn run_daemon(force_minimized: bool) {
             let _ = ctx.engine.unpause_all();
             false
         }
+        TrayCommand::Notify {
+            title,
+            body,
+            is_error,
+            click_action,
+        } => {
+            notify::show_notification(&title, &body, is_error, click_action);
+            false
+        }
         TrayCommand::Quit => true,
     });
 
@@ -180,6 +230,58 @@ pub fn run_daemon(force_minimized: bool) {
     ipc_server.stop();
     terminate_ui_child(&mut ui_child);
     ctx.shutdown_all();
+}
+
+fn spawn_notification_listener(
+    rt: &tokio::runtime::Runtime,
+    engine: EngineHandle,
+    cmd_tx: async_channel::Sender<TrayCommand>,
+    wake_loop: Arc<dyn Fn() + Send + Sync>,
+) {
+    let rx = engine.subscribe();
+    rt.spawn(async move {
+        while let Ok(event) = rx.recv().await {
+            match event {
+                EngineEvent::TaskCompleted { id, path, filename } => {
+                    let cfg = engine.get_config();
+                    if cfg.notify_on_complete {
+                        let size_text = engine
+                            .get_task(&id)
+                            .and_then(|t| t.total_length)
+                            .map(format_bytes)
+                            .unwrap_or_default();
+                        let (title, body) =
+                            notify::format_complete_notification(&filename, &size_text);
+                        let _ = cmd_tx.try_send(TrayCommand::Notify {
+                            title,
+                            body,
+                            is_error: false,
+                            click_action: NotifyClickAction::OpenDownloadDir { path },
+                        });
+                        wake_loop();
+                    }
+                }
+                EngineEvent::TaskError { id, message } => {
+                    let cfg = engine.get_config();
+                    if cfg.notify_on_error {
+                        let name = engine
+                            .get_task(&id)
+                            .map(|t| t.filename)
+                            .unwrap_or_else(|| id.to_string());
+                        let (title, body) = notify::format_error_notification(&name, &message);
+                        let _ = cmd_tx.try_send(TrayCommand::Notify {
+                            title,
+                            body,
+                            is_error: true,
+                            click_action: NotifyClickAction::ShowWindow,
+                        });
+                        wake_loop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
 }
 
 fn ensure_ui_process(

@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_state;
+mod autostart;
 mod daemon;
 mod format;
 mod ipc;
+mod notify;
 mod tray;
 mod ui;
 #[cfg(windows)]

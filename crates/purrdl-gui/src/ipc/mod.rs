@@ -46,6 +46,10 @@ pub enum IpcRequest {
         urls: Vec<String>,
         options: Box<TaskOptions>,
     },
+    AddTorrent {
+        torrent_base64: String,
+        options: Box<TaskOptions>,
+    },
     Pause {
         id: TaskId,
     },
@@ -93,6 +97,7 @@ pub enum IpcPush {
 pub trait DaemonCallbacks: Send + Sync + 'static {
     fn rpc_status_text(&self) -> String;
     fn restart_rpc_server(&self);
+    fn sync_autostart(&self, enabled: bool);
     fn request_daemon_shutdown(&self);
 }
 
@@ -113,6 +118,8 @@ mod tests {
         }
 
         fn restart_rpc_server(&self) {}
+
+        fn sync_autostart(&self, _enabled: bool) {}
 
         fn request_daemon_shutdown(&self) {
             self.shutdown_called.store(true, Ordering::SeqCst);
@@ -162,6 +169,30 @@ mod tests {
         let snap = client.snapshot();
         assert_eq!(snap.tasks.len(), 1);
         assert_eq!(snap.tasks[0].id, id);
+
+        // Command roundtrip: add paused .torrent task & verify snapshot.
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(
+            b"d4:infod6:lengthi2048e4:name9:movie.mkv12:piece lengthi16384e6:pieces20:",
+        );
+        torrent.extend_from_slice(&[0x22; 20]);
+        torrent.extend_from_slice(b"ee");
+        let bt_id = client
+            .add_torrent(
+                &torrent,
+                TaskOptions {
+                    pause_on_add: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let snap2 = client.snapshot();
+        assert!(
+            snap2
+                .tasks
+                .iter()
+                .any(|t| t.id == bt_id && t.filename == "movie.mkv")
+        );
 
         // Server-to-UI focus control push.
         server.push_to_ui(IpcPush::FocusWindow {

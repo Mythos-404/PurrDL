@@ -238,6 +238,23 @@ impl IpcClient {
         }
     }
 
+    pub fn add_torrent(
+        &self,
+        torrent_bytes: &[u8],
+        options: TaskOptions,
+    ) -> Result<TaskId, String> {
+        use base64::Engine as _;
+        let torrent_base64 = base64::engine::general_purpose::STANDARD.encode(torrent_bytes);
+        match self.send(IpcRequest::AddTorrent {
+            torrent_base64,
+            options: Box::new(options),
+        })? {
+            IpcReply::TaskId(id) => Ok(id),
+            IpcReply::Error(e) => Err(e),
+            _ => Err("unexpected IPC reply".into()),
+        }
+    }
+
     pub fn pause(&self, id: &TaskId) -> Result<(), String> {
         match self.send(IpcRequest::Pause { id: id.clone() })? {
             IpcReply::Ok => Ok(()),
