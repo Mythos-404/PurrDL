@@ -303,6 +303,14 @@ impl PurrAppView {
                     .when(limit > 0, |el| {
                         el.child(format!("限速: {}/s", format_bytes(limit)))
                     })
+                    .when(stats.upload_speed > 0, |el| {
+                        el.child(
+                            div()
+                                .font_semibold()
+                                .text_color(theme.success)
+                                .child(format!("↑ {}", format_speed(stats.upload_speed))),
+                        )
+                    })
                     .child(
                         div()
                             .font_semibold()

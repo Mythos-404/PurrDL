@@ -5,15 +5,18 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use purrdl_core::{HeuristicPhase, TaskSnapshot, TaskStatus};
+use purrdl_core::{HeuristicPhase, TaskKind, TaskSnapshot, TaskStatus};
 
 pub fn render_task_card(task: &TaskSnapshot, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let id = task.id.clone();
     let target_path = task.target_path.clone();
     let dir_path = task.dir.clone();
+    let is_bt = task.kind == TaskKind::BitTorrent;
+    let is_seeding = task.bt.as_ref().is_some_and(|b| b.seeding);
 
     let (status_label, status_color, status_icon) = match task.status {
+        TaskStatus::Active if is_seeding => ("做种中", theme.success, LucideIcon::Download),
         TaskStatus::Active => ("下载中", theme.primary, LucideIcon::Download),
         TaskStatus::Waiting => ("等待中", theme.warning, LucideIcon::Clock),
         TaskStatus::Paused => ("已暂停", theme.muted_foreground, LucideIcon::Pause),
@@ -139,6 +142,19 @@ pub fn render_task_card(task: &TaskSnapshot, cx: &App) -> impl IntoElement {
                                 .truncate()
                                 .child(task.filename.clone()),
                         )
+                        .when(is_bt, |el| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(theme.primary.opacity(0.18))
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.primary)
+                                    .child("BT"),
+                            )
+                        })
                         .child(
                             div()
                                 .px_2()
@@ -150,7 +166,26 @@ pub fn render_task_card(task: &TaskSnapshot, cx: &App) -> impl IntoElement {
                                 .child(status_label),
                         )
                         .when(task.status == TaskStatus::Active, |el| {
-                            if let Some(ref h) = task.heuristic {
+                            if let Some(ref bt) = task.bt {
+                                let (badge_text, badge_color) = if bt.seeding {
+                                    (format!("做种 · Peers {}", bt.peers_live), theme.success)
+                                } else {
+                                    (
+                                        format!("Peers {} · 做种 {}", bt.peers_live, bt.seeders),
+                                        theme.primary,
+                                    )
+                                };
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(badge_color.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(badge_color)
+                                        .child(badge_text),
+                                )
+                            } else if let Some(ref h) = task.heuristic {
                                 let (badge_text, badge_color) = match h.phase {
                                     HeuristicPhase::Probing => (
                                         format!(
@@ -238,13 +273,30 @@ pub fn render_task_card(task: &TaskSnapshot, cx: &App) -> impl IntoElement {
                         .items_center()
                         .gap_3()
                         .when(task.status == TaskStatus::Active, |el| {
-                            el.child(
-                                div()
-                                    .font_semibold()
-                                    .text_color(theme.primary)
-                                    .child(format!("↓ {}", format_speed(task.download_speed))),
-                            )
-                            .child(format!("剩余 {}", format_eta(task.eta_secs)))
+                            let bt_up = task.bt.as_ref().map(|b| b.upload_speed).unwrap_or(0);
+                            let bt_uploaded =
+                                task.bt.as_ref().map(|b| b.uploaded_bytes).unwrap_or(0);
+                            el.when(!is_seeding, |el| {
+                                el.child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(theme.primary)
+                                        .child(format!("↓ {}", format_speed(task.download_speed))),
+                                )
+                            })
+                            .when(bt_up > 0 || is_seeding, |el| {
+                                el.child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(theme.success)
+                                        .child(format!("↑ {}", format_speed(bt_up))),
+                                )
+                            })
+                            .child(if is_seeding {
+                                format!("已上传 {}", format_bytes(bt_uploaded))
+                            } else {
+                                format!("剩余 {}", format_eta(task.eta_secs))
+                            })
                         })
                         .when_some(task.error_message.clone(), |el, msg| {
                             el.child(
