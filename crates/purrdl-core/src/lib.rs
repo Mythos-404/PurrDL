@@ -1,5 +1,6 @@
 //! Core multi-threaded download engine for PurrDL.
 
+pub mod bt;
 pub mod config;
 pub mod engine;
 pub mod error;
@@ -15,7 +16,7 @@ pub use engine::EngineHandle;
 pub use error::{CoreError, CoreResult};
 pub use events::EngineEvent;
 pub use model::{
-    EngineSnapshot, GlobalStats, HeuristicInfo, HeuristicPhase, HostProfile, Segment, TaskId,
-    TaskOptions, TaskRecord, TaskSnapshot, TaskStatus,
+    BtInfo, EngineSnapshot, GlobalStats, HeuristicInfo, HeuristicPhase, HostProfile, Segment,
+    TaskId, TaskKind, TaskOptions, TaskRecord, TaskSnapshot, TaskStatus,
 };
 pub use worker::WorkerTuning;

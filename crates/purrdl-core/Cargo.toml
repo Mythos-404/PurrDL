@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 tokio.workspace = true
 reqwest.workspace = true
+librqbit.workspace = true
 async-channel.workspace = true
 futures-util.workspace = true
 bytes.workspace = true

@@ -1,15 +1,17 @@
 mod runtime;
 
+use crate::bt::{BtManager, is_magnet_url, parse_magnet_metadata, parse_torrent_metadata};
 use crate::config::AppConfig;
 use crate::error::{CoreError, CoreResult};
 use crate::events::EngineEvent;
 use crate::limiter::BandwidthLimiter;
 use crate::model::{
-    EngineSnapshot, GlobalStats, HeuristicInfo, HostProfile, TaskId, TaskOptions, TaskRecord,
-    TaskSnapshot, TaskStatus, now_ms,
+    BtInfo, EngineSnapshot, GlobalStats, HeuristicInfo, HostProfile, TaskId, TaskKind, TaskOptions,
+    TaskRecord, TaskSnapshot, TaskStatus, now_ms,
 };
 use crate::storage::Storage;
 use crate::worker::{CancelReason, SegmentPool, WorkerTuning, derive_filename};
+pub(crate) use runtime::compact_process_heap;
 use runtime::{compute_global_stats, progress_broadcaster_loop, scheduler_loop, snapshot_entry};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,9 +24,11 @@ pub(super) struct ActiveRuntime {
     pub(super) cancel_tx: watch::Sender<CancelReason>,
     pub(super) pool_slot: Arc<Mutex<Option<Arc<SegmentPool>>>>,
     pub(super) heuristic_slot: Arc<Mutex<Option<HeuristicInfo>>>,
+    pub(super) bt_slot: Arc<Mutex<Option<BtInfo>>>,
     pub(super) completed_atomic: Arc<AtomicU64>,
     pub(super) connections_atomic: Arc<AtomicUsize>,
-    pub(super) speed_bps: AtomicU64,
+    pub(super) speed_bps: Arc<AtomicU64>,
+    pub(super) upload_speed_bps: Arc<AtomicU64>,
     pub(super) last_sample_bytes: AtomicU64,
     pub(super) task_limiter: BandwidthLimiter,
 }
@@ -45,6 +49,7 @@ pub(super) struct EngineInner {
     pub(super) storage: Storage,
     pub(super) state: RwLock<EngineState>,
     pub(super) global_limiter: BandwidthLimiter,
+    pub(super) bt_manager: Arc<BtManager>,
     pub(super) tuning: WorkerTuning,
     pub(super) schedule_notify: Notify,
     pub(super) active_notify: Notify,
@@ -95,6 +100,11 @@ impl EngineHandle {
         }
 
         let global_limiter = BandwidthLimiter::new(config.max_overall_download_limit);
+        let bt_manager = Arc::new(BtManager::new(
+            config.bt_seed_after_complete,
+            config.max_overall_download_limit,
+            config.bt_max_upload_limit,
+        ));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let inner = Arc::new(EngineInner {
@@ -106,6 +116,7 @@ impl EngineHandle {
                 stopped_total,
             }),
             global_limiter,
+            bt_manager,
             tuning,
             schedule_notify: Notify::new(),
             active_notify: Notify::new(),
@@ -150,20 +161,36 @@ impl EngineHandle {
         if cleaned_urls.is_empty() {
             return Err(CoreError::InvalidUrl("at least one URL is required".into()));
         }
-        for u in &cleaned_urls {
-            let parsed =
-                url::Url::parse(u).map_err(|e| CoreError::InvalidUrl(format!("{u}: {e}")))?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(CoreError::InvalidUrl(format!(
-                    "unsupported scheme '{}'",
-                    parsed.scheme()
-                )));
+
+        let is_magnet = is_magnet_url(&cleaned_urls[0]);
+        let (kind, initial_name, info_hash) = if is_magnet {
+            let (magnet_name, hash) = parse_magnet_metadata(&cleaned_urls[0])?;
+            let name = options
+                .out
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::writer::sanitize_filename)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(magnet_name);
+            (TaskKind::BitTorrent, name, Some(hash))
+        } else {
+            for u in &cleaned_urls {
+                let parsed =
+                    url::Url::parse(u).map_err(|e| CoreError::InvalidUrl(format!("{u}: {e}")))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(CoreError::InvalidUrl(format!(
+                        "unsupported scheme '{}'",
+                        parsed.scheme()
+                    )));
+                }
             }
-        }
+            let name = derive_filename(options.out.as_deref(), None, &cleaned_urls[0]);
+            (TaskKind::Http, name, None)
+        };
 
         let id = TaskId::generate();
         let now = now_ms();
-        let initial_name = derive_filename(options.out.as_deref(), None, &cleaned_urls[0]);
 
         let record = {
             let mut state = self.inner.state.write().expect("state poisoned");
@@ -180,6 +207,7 @@ impl EngineHandle {
 
             let record = TaskRecord {
                 id: id.clone(),
+                kind,
                 urls: cleaned_urls,
                 dir,
                 filename: initial_name,
@@ -191,6 +219,75 @@ impl EngineHandle {
                 last_modified: None,
                 segments: Vec::new(),
                 options,
+                info_hash,
+                torrent_bytes: None,
+                error_message: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            state.tasks.insert(
+                id.clone(),
+                TaskEntry {
+                    record: record.clone(),
+                    runtime: None,
+                },
+            );
+            record
+        };
+
+        self.inner.storage.save_task(&record)?;
+        self.inner.broadcast(EngineEvent::TaskAdded(id.clone()));
+        self.inner.broadcast_snapshot();
+        self.inner.schedule_notify.notify_one();
+        Ok(id)
+    }
+
+    pub fn add_torrent(&self, torrent_bytes: Vec<u8>, options: TaskOptions) -> CoreResult<TaskId> {
+        if torrent_bytes.is_empty() {
+            return Err(CoreError::InvalidUrl("empty .torrent payload".into()));
+        }
+        let (parsed_name, total_length, info_hash) = parse_torrent_metadata(&torrent_bytes)?;
+        let initial_name = options
+            .out
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::writer::sanitize_filename)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(parsed_name);
+
+        let id = TaskId::generate();
+        let now = now_ms();
+
+        let record = {
+            let mut state = self.inner.state.write().expect("state poisoned");
+            let dir = options
+                .dir
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| state.config.download_dir.clone());
+            let status = if options.pause_on_add {
+                TaskStatus::Paused
+            } else {
+                TaskStatus::Waiting
+            };
+
+            let record = TaskRecord {
+                id: id.clone(),
+                kind: TaskKind::BitTorrent,
+                urls: vec![format!("magnet:?xt=urn:btih:{info_hash}")],
+                dir,
+                filename: initial_name,
+                status,
+                total_length,
+                completed_length: 0,
+                supports_range: false,
+                etag: None,
+                last_modified: None,
+                segments: Vec::new(),
+                options,
+                info_hash: Some(info_hash),
+                torrent_bytes: Some(torrent_bytes),
                 error_message: None,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -353,7 +450,11 @@ impl EngineHandle {
                 // Brief wait so cancelled workers release file handles on Windows.
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 let _ = tokio::fs::remove_file(&temp).await;
-                let _ = tokio::fs::remove_file(&target).await;
+                if target.is_dir() {
+                    let _ = tokio::fs::remove_dir_all(&target).await;
+                } else {
+                    let _ = tokio::fs::remove_file(&target).await;
+                }
             });
         } else {
             // Always clean up partial `.purrdl` file when a non-complete task is removed.
@@ -445,6 +546,7 @@ impl EngineHandle {
         self.inner
             .global_limiter
             .set_limit(normalized.max_overall_download_limit);
+        self.inner.bt_manager.sync_config(&normalized);
 
         {
             let mut state = self.inner.state.write().expect("state poisoned");
@@ -495,5 +597,9 @@ impl EngineHandle {
         }
         self.inner.schedule_notify.notify_waiters();
         self.inner.active_notify.notify_waiters();
+        let bt = Arc::clone(&self.inner.bt_manager);
+        self.tokio_handle.spawn(async move {
+            bt.shutdown().await;
+        });
     }
 }

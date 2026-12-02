@@ -164,9 +164,31 @@ pub struct TaskOptions {
     pub pause_on_add: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Http,
+    BitTorrent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BtInfo {
+    pub info_hash: String,
+    pub peers_connected: usize,
+    pub peers_live: usize,
+    pub seeders: usize,
+    pub upload_speed: u64,
+    pub uploaded_bytes: u64,
+    pub file_count: usize,
+    pub seeding: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: TaskId,
+    #[serde(default)]
+    pub kind: TaskKind,
     pub urls: Vec<String>,
     pub dir: PathBuf,
     pub filename: String,
@@ -178,6 +200,10 @@ pub struct TaskRecord {
     pub last_modified: Option<String>,
     pub segments: Vec<Segment>,
     pub options: TaskOptions,
+    #[serde(default)]
+    pub info_hash: Option<String>,
+    #[serde(default)]
+    pub torrent_bytes: Option<Vec<u8>>,
     pub error_message: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -200,6 +226,8 @@ impl TaskRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSnapshot {
     pub id: TaskId,
+    #[serde(default)]
+    pub kind: TaskKind,
     pub urls: Vec<String>,
     pub dir: PathBuf,
     pub filename: String,
@@ -215,6 +243,8 @@ pub struct TaskSnapshot {
     pub segments: Vec<Segment>,
     #[serde(default)]
     pub heuristic: Option<HeuristicInfo>,
+    #[serde(default)]
+    pub bt: Option<BtInfo>,
     pub error_message: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -226,6 +256,7 @@ impl TaskSnapshot {
         download_speed: u64,
         connections: usize,
         heuristic: Option<HeuristicInfo>,
+        bt: Option<BtInfo>,
     ) -> Self {
         let progress = match record.total_length {
             Some(total) if total > 0 => {
@@ -243,8 +274,20 @@ impl TaskSnapshot {
             _ => None,
         };
 
+        let bt = bt.or_else(|| {
+            if record.kind == TaskKind::BitTorrent {
+                Some(BtInfo {
+                    info_hash: record.info_hash.clone().unwrap_or_default(),
+                    ..Default::default()
+                })
+            } else {
+                None
+            }
+        });
+
         Self {
             id: record.id.clone(),
+            kind: record.kind,
             urls: record.urls.clone(),
             dir: record.dir.clone(),
             filename: record.filename.clone(),
@@ -259,6 +302,7 @@ impl TaskSnapshot {
             supports_range: record.supports_range,
             segments: record.segments.clone(),
             heuristic,
+            bt,
             error_message: record.error_message.clone(),
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.updated_at_ms,

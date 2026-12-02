@@ -39,6 +39,24 @@ pub struct AppConfig {
     pub theme: ThemePreference,
     pub user_agent: String,
     pub proxy: Option<String>,
+    /// Show OS notification when a download completes.
+    pub notify_on_complete: bool,
+    /// Show OS notification when a download fails.
+    pub notify_on_error: bool,
+    /// Show OS notification when a task is pushed via Aria2 JSON-RPC.
+    pub notify_on_rpc_push: bool,
+    /// Launch PurrDL minimized at Windows login.
+    pub auto_start: bool,
+    /// Enable BitTorrent / Magnet support.
+    pub bt_enabled: bool,
+    /// Enable DHT network for peer discovery.
+    pub bt_enable_dht: bool,
+    /// Listening port for BitTorrent (0 = auto-assigned).
+    pub bt_listen_port: u16,
+    /// Keep seeding after a BitTorrent download finishes.
+    pub bt_seed_after_complete: bool,
+    /// Bytes/sec upload limit for BitTorrent, 0 = unlimited.
+    pub bt_max_upload_limit: u64,
 }
 
 impl Default for AppConfig {
@@ -64,6 +82,15 @@ impl Default for AppConfig {
             theme: ThemePreference::Dark,
             user_agent: "PurrDL/0.1.0".to_string(),
             proxy: None,
+            notify_on_complete: true,
+            notify_on_error: true,
+            notify_on_rpc_push: true,
+            auto_start: false,
+            bt_enabled: true,
+            bt_enable_dht: true,
+            bt_listen_port: 0,
+            bt_seed_after_complete: false,
+            bt_max_upload_limit: 0,
         }
     }
 }

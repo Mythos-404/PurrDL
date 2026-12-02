@@ -1,9 +1,10 @@
 use super::{ActiveRuntime, EngineHandle, EngineInner, EngineState, TaskEntry};
+use crate::bt::{BtRunContext, run_bt_task};
 use crate::error::CoreResult;
 use crate::events::EngineEvent;
 use crate::limiter::BandwidthLimiter;
 use crate::model::{
-    EngineSnapshot, GlobalStats, TaskId, TaskRecord, TaskSnapshot, TaskStatus, now_ms,
+    EngineSnapshot, GlobalStats, TaskId, TaskKind, TaskRecord, TaskSnapshot, TaskStatus, now_ms,
 };
 use crate::worker::{CancelReason, DownloadOutcome, DownloadRunContext, run_download_task};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -62,14 +63,16 @@ pub(super) fn snapshot_entry(entry: &TaskEntry) -> TaskSnapshot {
         let speed = rt.speed_bps.load(Ordering::Relaxed);
         let conns = rt.connections_atomic.load(Ordering::Relaxed);
         let heuristic = rt.heuristic_slot.lock().ok().and_then(|g| g.clone());
-        TaskSnapshot::from_record(&rec, speed, conns, heuristic)
+        let bt = rt.bt_slot.lock().ok().and_then(|g| g.clone());
+        TaskSnapshot::from_record(&rec, speed, conns, heuristic, bt)
     } else {
-        TaskSnapshot::from_record(&entry.record, 0, 0, None)
+        TaskSnapshot::from_record(&entry.record, 0, 0, None, None)
     }
 }
 
 pub(super) fn compute_global_stats(state: &EngineState) -> GlobalStats {
     let mut download_speed = 0u64;
+    let mut upload_speed = 0u64;
     let mut num_active = 0usize;
     let mut num_waiting = 0usize;
     let mut num_stopped = 0usize;
@@ -81,6 +84,8 @@ pub(super) fn compute_global_stats(state: &EngineState) -> GlobalStats {
                 if let Some(ref rt) = entry.runtime {
                     download_speed =
                         download_speed.saturating_add(rt.speed_bps.load(Ordering::Relaxed));
+                    upload_speed =
+                        upload_speed.saturating_add(rt.upload_speed_bps.load(Ordering::Relaxed));
                 }
             }
             TaskStatus::Waiting | TaskStatus::Paused => num_waiting += 1,
@@ -90,7 +95,7 @@ pub(super) fn compute_global_stats(state: &EngineState) -> GlobalStats {
 
     GlobalStats {
         download_speed,
-        upload_speed: 0,
+        upload_speed,
         num_active,
         num_waiting,
         num_stopped,
@@ -139,16 +144,21 @@ pub(super) async fn scheduler_loop(handle: EngineHandle, mut shutdown_rx: watch:
                     let task_limiter = BandwidthLimiter::new(limit);
                     let completed_atomic = Arc::new(AtomicU64::new(entry.record.completed_length));
                     let connections_atomic = Arc::new(AtomicUsize::new(0));
+                    let speed_bps = Arc::new(AtomicU64::new(0));
+                    let upload_speed_bps = Arc::new(AtomicU64::new(0));
                     let pool_slot = Arc::new(Mutex::new(None));
                     let heuristic_slot = Arc::new(Mutex::new(None));
+                    let bt_slot = Arc::new(Mutex::new(None));
 
                     let runtime = Arc::new(ActiveRuntime {
                         cancel_tx,
                         pool_slot: Arc::clone(&pool_slot),
                         heuristic_slot: Arc::clone(&heuristic_slot),
+                        bt_slot: Arc::clone(&bt_slot),
                         completed_atomic: Arc::clone(&completed_atomic),
                         connections_atomic: Arc::clone(&connections_atomic),
-                        speed_bps: AtomicU64::new(0),
+                        speed_bps: Arc::clone(&speed_bps),
+                        upload_speed_bps: Arc::clone(&upload_speed_bps),
                         last_sample_bytes: AtomicU64::new(entry.record.completed_length),
                         task_limiter: task_limiter.clone(),
                     });
@@ -160,8 +170,11 @@ pub(super) async fn scheduler_loop(handle: EngineHandle, mut shutdown_rx: watch:
                         cancel_rx,
                         completed_atomic,
                         connections_atomic,
+                        speed_bps,
+                        upload_speed_bps,
                         pool_slot,
                         heuristic_slot,
+                        bt_slot,
                     ));
                 }
             }
@@ -175,11 +188,15 @@ pub(super) async fn scheduler_loop(handle: EngineHandle, mut shutdown_rx: watch:
             cancel_rx,
             completed_atomic,
             connections_atomic,
+            speed_bps,
+            upload_speed_bps,
             pool_slot,
             heuristic_slot,
+            bt_slot,
         ) in to_launch
         {
             let task_id = record.id.clone();
+            let kind = record.kind;
             let _ = handle.inner.storage.save_task(&record);
             handle
                 .inner
@@ -191,44 +208,86 @@ pub(super) async fn scheduler_loop(handle: EngineHandle, mut shutdown_rx: watch:
             let id_for_meta = task_id.clone();
             let inner_for_meta = Arc::clone(&inner);
 
-            let run_ctx = DownloadRunContext {
-                record,
-                config,
-                storage: inner.storage.clone(),
-                global_limiter: inner.global_limiter.clone(),
-                task_limiter,
-                tuning: inner.tuning,
-                cancel_rx,
-                completed_atomic,
-                connections_atomic,
-                pool_slot,
-                heuristic_slot,
-                metadata_callback: Box::new(move |probe, final_filename| {
-                    let saved = {
-                        let mut state = inner_for_meta.state.write().expect("state poisoned");
-                        if let Some(entry) = state.tasks.get_mut(&id_for_meta) {
-                            entry.record.filename = final_filename;
-                            entry.record.total_length = probe.total_length;
-                            entry.record.supports_range = probe.supports_range;
-                            entry.record.etag = probe.etag;
-                            entry.record.last_modified = probe.last_modified;
-                            entry.record.updated_at_ms = now_ms();
-                            Some(entry.record.clone())
-                        } else {
-                            None
-                        }
+            match kind {
+                TaskKind::Http => {
+                    let run_ctx = DownloadRunContext {
+                        record,
+                        config,
+                        storage: inner.storage.clone(),
+                        global_limiter: inner.global_limiter.clone(),
+                        task_limiter,
+                        tuning: inner.tuning,
+                        cancel_rx,
+                        completed_atomic,
+                        connections_atomic,
+                        pool_slot,
+                        heuristic_slot,
+                        metadata_callback: Box::new(move |probe, final_filename| {
+                            let saved = {
+                                let mut state =
+                                    inner_for_meta.state.write().expect("state poisoned");
+                                if let Some(entry) = state.tasks.get_mut(&id_for_meta) {
+                                    entry.record.filename = final_filename;
+                                    entry.record.total_length = probe.total_length;
+                                    entry.record.supports_range = probe.supports_range;
+                                    entry.record.etag = probe.etag;
+                                    entry.record.last_modified = probe.last_modified;
+                                    entry.record.updated_at_ms = now_ms();
+                                    Some(entry.record.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(rec) = saved {
+                                let _ = inner_for_meta.storage.save_task(&rec);
+                                inner_for_meta.broadcast_snapshot();
+                            }
+                        }),
                     };
-                    if let Some(rec) = saved {
-                        let _ = inner_for_meta.storage.save_task(&rec);
-                        inner_for_meta.broadcast_snapshot();
-                    }
-                }),
-            };
 
-            tokio::spawn(async move {
-                let res = run_download_task(run_ctx).await;
-                handle_task_finished(&inner, &task_id, res);
-            });
+                    tokio::spawn(async move {
+                        let res = run_download_task(run_ctx).await;
+                        handle_task_finished(&inner, &task_id, res);
+                    });
+                }
+                TaskKind::BitTorrent => {
+                    let bt_ctx = BtRunContext {
+                        record,
+                        config,
+                        manager: Arc::clone(&inner.bt_manager),
+                        cancel_rx,
+                        completed_atomic,
+                        speed_bps,
+                        upload_speed_bps,
+                        connections_atomic,
+                        bt_slot,
+                        metadata_callback: Box::new(move |final_name, total_len, info_hash| {
+                            let saved = {
+                                let mut state =
+                                    inner_for_meta.state.write().expect("state poisoned");
+                                if let Some(entry) = state.tasks.get_mut(&id_for_meta) {
+                                    entry.record.filename = final_name;
+                                    entry.record.total_length = total_len;
+                                    entry.record.info_hash = Some(info_hash);
+                                    entry.record.updated_at_ms = now_ms();
+                                    Some(entry.record.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(rec) = saved {
+                                let _ = inner_for_meta.storage.save_task(&rec);
+                                inner_for_meta.broadcast_snapshot();
+                            }
+                        }),
+                    };
+
+                    tokio::spawn(async move {
+                        let res = run_bt_task(bt_ctx).await;
+                        handle_task_finished(&inner, &task_id, res);
+                    });
+                }
+            }
         }
 
         tokio::select! {
@@ -272,6 +331,7 @@ fn handle_task_finished(
                     entry.record.total_length = Some(total_length);
                     entry.record.completed_length = total_length;
                     entry.record.segments = Vec::new();
+                    entry.record.torrent_bytes = None;
                     entry.record.status = TaskStatus::Complete;
                     entry.record.error_message = None;
                     inc_stopped = true;
@@ -385,27 +445,35 @@ pub(super) async fn progress_broadcaster_loop(
                 }
                 if let Some(ref rt) = entry.runtime {
                     let current_bytes = rt.completed_atomic.load(Ordering::Relaxed);
-                    let prev_bytes = rt.last_sample_bytes.swap(current_bytes, Ordering::Relaxed);
-                    let delta = current_bytes.saturating_sub(prev_bytes);
-                    let instant_bps = delta * (1000 / tick_ms);
-                    let prev_speed = rt.speed_bps.load(Ordering::Relaxed);
-                    let smoothed = if prev_speed == 0 {
-                        instant_bps
-                    } else {
-                        ((instant_bps as f64 * 0.65) + (prev_speed as f64 * 0.35)) as u64
-                    };
-                    rt.speed_bps.store(smoothed, Ordering::Relaxed);
                     entry.record.completed_length = current_bytes;
 
-                    if should_checkpoint
-                        && let Some(pool) = rt.pool_slot.lock().ok().and_then(|g| g.clone())
-                    {
-                        let mut durable = entry.record.clone();
-                        let segs = pool.snapshot_durable();
-                        durable.completed_length = segs.iter().map(|s| s.completed()).sum();
-                        durable.segments = segs;
-                        durable.updated_at_ms = now_ms();
-                        checkpoints.push(durable);
+                    if entry.record.kind == TaskKind::Http {
+                        let prev_bytes =
+                            rt.last_sample_bytes.swap(current_bytes, Ordering::Relaxed);
+                        let delta = current_bytes.saturating_sub(prev_bytes);
+                        let instant_bps = delta * (1000 / tick_ms);
+                        let prev_speed = rt.speed_bps.load(Ordering::Relaxed);
+                        let smoothed = if prev_speed == 0 {
+                            instant_bps
+                        } else {
+                            ((instant_bps as f64 * 0.65) + (prev_speed as f64 * 0.35)) as u64
+                        };
+                        rt.speed_bps.store(smoothed, Ordering::Relaxed);
+                    }
+
+                    if should_checkpoint {
+                        if let Some(pool) = rt.pool_slot.lock().ok().and_then(|g| g.clone()) {
+                            let mut durable = entry.record.clone();
+                            let segs = pool.snapshot_durable();
+                            durable.completed_length = segs.iter().map(|s| s.completed()).sum();
+                            durable.segments = segs;
+                            durable.updated_at_ms = now_ms();
+                            checkpoints.push(durable);
+                        } else if entry.record.kind == TaskKind::BitTorrent {
+                            let mut durable = entry.record.clone();
+                            durable.updated_at_ms = now_ms();
+                            checkpoints.push(durable);
+                        }
                     }
                 }
             }
@@ -424,7 +492,7 @@ pub(super) async fn progress_broadcaster_loop(
 }
 
 #[cfg(windows)]
-fn compact_process_heap() {
+pub(crate) fn compact_process_heap() {
     use std::ffi::c_void;
 
     #[link(name = "kernel32")]
@@ -442,4 +510,4 @@ fn compact_process_heap() {
 }
 
 #[cfg(not(windows))]
-fn compact_process_heap() {}
+pub(crate) fn compact_process_heap() {}
