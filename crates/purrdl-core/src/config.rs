@@ -2,6 +2,8 @@ use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub const DEFAULT_USER_AGENT: &str = concat!("PurrDL/", env!("CARGO_PKG_VERSION"));
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
@@ -80,7 +82,7 @@ impl Default for AppConfig {
             close_action: CloseAction::MinimizeToTray,
             start_minimized: false,
             theme: ThemePreference::Dark,
-            user_agent: "PurrDL/0.1.0".to_string(),
+            user_agent: DEFAULT_USER_AGENT.to_string(),
             proxy: None,
             notify_on_complete: true,
             notify_on_error: true,
@@ -114,7 +116,7 @@ impl AppConfig {
             self.rpc_listen_addr = "127.0.0.1:6800".to_string();
         }
         if self.user_agent.trim().is_empty() {
-            self.user_agent = "PurrDL/0.1.0".to_string();
+            self.user_agent = DEFAULT_USER_AGENT.to_string();
         }
         if let Some(ref p) = self.proxy
             && p.trim().is_empty()

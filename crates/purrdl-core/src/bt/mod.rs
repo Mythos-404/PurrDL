@@ -4,7 +4,7 @@
 //! starts and automatically tears it down after an idle grace period so background
 //! daemon memory stays near ~3.5 MB when no BT tasks are active.
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, DEFAULT_USER_AGENT};
 use crate::engine::compact_process_heap;
 use crate::error::{CoreError, CoreResult};
 use crate::model::{BtInfo, TaskRecord};
@@ -190,7 +190,7 @@ impl BtManager {
                 download_bps: to_nonzero_u32(self.download_limit.load(Ordering::Relaxed)),
                 upload_bps: to_nonzero_u32(self.upload_limit.load(Ordering::Relaxed)),
             },
-            client_name_and_version: Some("PurrDL/0.2.0".to_string()),
+            client_name_and_version: Some(DEFAULT_USER_AGENT.to_string()),
             ..Default::default()
         };
 

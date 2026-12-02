@@ -11,7 +11,7 @@ pub mod storage;
 pub mod worker;
 pub mod writer;
 
-pub use config::{AppConfig, CloseAction, ThemePreference};
+pub use config::{AppConfig, CloseAction, DEFAULT_USER_AGENT, ThemePreference};
 pub use engine::EngineHandle;
 pub use error::{CoreError, CoreResult};
 pub use events::EngineEvent;

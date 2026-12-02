@@ -6,7 +6,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use purrdl_core::{AppConfig, CloseAction, HostProfile, ThemePreference};
+use purrdl_core::{AppConfig, CloseAction, DEFAULT_USER_AGENT, HostProfile, ThemePreference};
 use std::path::PathBuf;
 
 pub struct SettingsView {
@@ -198,7 +198,7 @@ impl SettingsView {
                 ThemePreference::Light
             },
             user_agent: if ua.is_empty() {
-                "PurrDL/0.1.0".into()
+                DEFAULT_USER_AGENT.into()
             } else {
                 ua
             },
