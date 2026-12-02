@@ -43,7 +43,7 @@ jobs:
         env:
           RELEASES_JSON: ${{ steps.release.outputs.releases }}
         run: |
-          tag=$(printf '%s' "$RELEASES_JSON" | jq -r '[.[] | select(.tag != null and .tag != "") | .tag][0] // empty')
+          tag=$(printf '%s' "$RELEASES_JSON" | jq -r '[.[] | select(.package_name == "purrdl-gui" and .tag != null and .tag != "") | .tag][0] // empty')
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   release-plz-pr:

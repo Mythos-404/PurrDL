@@ -6,20 +6,20 @@ semver_check = false
 changelog_update = false
 git_tag_enable = false
 git_release_enable = false
+features_always_increment_minor = true
 pr_draft = false
 pr_name = "chore(release): v{{ version }}"
 
 [[package]]
 name = "purrdl-core"
-version_group = "purrdl"
+release = false
 
 [[package]]
 name = "purrdl-rpc"
-version_group = "purrdl"
+release = false
 
 [[package]]
 name = "purrdl-gui"
-version_group = "purrdl"
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
 git_release_enable = true
