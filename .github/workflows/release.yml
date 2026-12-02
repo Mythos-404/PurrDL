@@ -5,12 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Git tag to build and attach release assets to"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -23,6 +29,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
@@ -53,9 +61,17 @@ jobs:
 
       - name: Package portable archive and checksums
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $tag = if ($env:INPUT_TAG) {
+            $env:INPUT_TAG
+          } elseif ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $env:GITHUB_REF_NAME
+          } else {
+            "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
           $target = "x86_64-pc-windows-msvc"
           $bundleName = "purrdl-$tag-$target"
           $stageDir = Join-Path "dist" $bundleName
@@ -87,13 +103,14 @@ jobs:
             "| ``$bundleName.zip`` | $zipMb MB | ``$zipHash`` |"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CHECKSUM_PATH=$checksumPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $isPrerelease = ($tag -match '-(alpha|beta|rc)')
           "IS_PRERELEASE=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload workflow artifact (manual dispatch)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ inputs.tag == '' && !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
           name: purrdl-windows-x64
@@ -103,11 +120,12 @@ jobs:
           retention-days: 14
 
       - name: Publish GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           prerelease: ${{ env.IS_PRERELEASE == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: ${{ inputs.tag == '' }}
           files: |
             ${{ env.ZIP_PATH }}
             ${{ env.CHECKSUM_PATH }}

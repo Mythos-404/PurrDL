@@ -1,0 +1,29 @@
+[workspace]
+# Track versions via Git tags instead of crates.io (desktop app monorepo).
+git_only = true
+publish = false
+semver_check = false
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+pr_draft = false
+pr_name = "chore(release): v{{ version }}"
+
+[[package]]
+name = "purrdl-core"
+version_group = "purrdl"
+
+[[package]]
+name = "purrdl-rpc"
+version_group = "purrdl"
+
+[[package]]
+name = "purrdl-gui"
+version_group = "purrdl"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "PurrDL v{{ version }}"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = ["purrdl-core", "purrdl-rpc"]
