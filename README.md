@@ -28,12 +28,12 @@
 
 | 指标 | 实测值 | 说明 |
 | :--- | ---: | :--- |
-| **深度后台待机内存（Private Commit）** | **3.45 MB** | 关窗超过 30 秒自动退出 UI 子进程，GPU 驱动完全卸载 |
-| **后台工作集（Working Set）** | **15.84 MB** | 含 Windows 系统共享只读 DLL 页 |
+| **深度后台待机内存（Private Commit）** | **~4.6 MB** | 关窗超过 30 秒自动退出 UI 子进程，GPU 驱动与空闲 BT 引擎完全卸载 |
+| **后台工作集（Working Set）** | **~16.9 MB** | 含 Windows 系统共享只读 DLL 页 |
 | **后台常驻线程数** | **6** | 原生 Win32 托盘消息循环 + 2 线程 Tokio，空闲 0% CPU |
 | **热重开窗口耗时（关窗 30 秒内）** | **10 ms** | 隐藏宽限期内直接 `SW_SHOW` 瞬时恢复 |
 | **冷重开窗口耗时（深度休眠后）** | **231 ms** | 单次 `Bootstrap` IPC + 并行事件流拉起 |
-| **单文件 Release 体积** | **14.62 MB** | 仅内嵌 29 个必需 SVG 图标 + Fat LTO 优化 |
+| **单文件 Release 体积** | **17.96 MB** | 含 HTTP 启发式引擎 + 完整 BitTorrent/DHT + 29 个必需 SVG 图标 + Fat LTO |
 
 ---
 
@@ -50,15 +50,20 @@
   - Windows NTFS 稀疏文件预分配（`FSCTL_SET_SPARSE`）+ 512 KiB 写缓冲零过冲复用 + 崩溃安全 2 秒批量断点落盘；
   - 全局与单任务令牌桶限速支持运行时热更新。
 
-### 2. 原生 GPUI 桌面界面与极低占用双模式（`purrdl-gui`）
+### 2. 原生 GPUI 桌面界面、系统通知与自启动（`purrdl-gui`）
 - **单二进制双模式**：默认以纯 Win32 托盘守护模式常驻（不初始化 GPUI / Direct3D 11 / DirectWrite），打开界面时按需派生 `purrdl.exe --ui` 子进程。
 - **30 秒热重开宽限期**：点击 `×` 最小化到托盘后瞬间隐藏并暂停离屏渲染，30 秒内重开仅需 **10 ms**；超时自动退出 UI 子进程，由系统 100% 回收全部图形内存与线程。
-- **安全本机 IPC**：守护进程与 `--ui` 通过仅绑定 `127.0.0.1:0`、带 128-bit 随机环境变量 Token 鉴权的 NDJSON 通道实时同步快照与指令，UI 进程无需启动 Tokio 或 `reqwest`。
-- **现代交互体验**：自定义无边框标题栏、深/浅色主题一键切换、多段并发可视化进度条、剪贴板链接自动识别与零轮询系统托盘菜单。
+- **零依赖原生系统通知**：由后台守护进程直接通过 Win32 `Shell_NotifyIconW(NIF_INFO)` 推送 Windows 10/11 原生下载完成 / 远程推送 / 失败通知（关窗后后台依然生效，无需写入开始菜单快捷方式）；点击下载完成通知可直接打开下载目录并定位文件，点击推送/失败通知可唤起主窗口。
+- **一键开机自启动**：设置页支持一键开关 Windows 登录静默自启动（写入当前用户 `HKCU\...\Run`，附带 `--minimized` 静默驻留托盘）。
+- **现代交互体验**：自定义无边框标题栏、深/浅色主题一键切换、多段并发可视化进度条、剪贴板 HTTP / `magnet:?` 自动识别、原生 `.torrent` 文件选择对话框与零轮询系统托盘菜单。
 
-### 3. Aria2 JSON-RPC 2.0 原生兼容（`purrdl-rpc`）
+### 3. 按需惰性加载 BitTorrent / 磁力引擎（`librqbit`）
+- **零空载代价**：仅在启动磁力链或 `.torrent` 任务时才惰性初始化 BT 会话，无活跃 BT 任务超过 15 秒后自动停止 DHT/Peer 会话并触发堆紧缩，回归极低后台内存。
+- **完整 BT 体验**：支持 `magnet:?` 磁力链、本地 `.torrent` 种子文件、DHT 分布式网络、暂停/续传/删除、实时 Peers / 做种数 / 上传速率展示、监听端口与上传限速设置，默认下载完成后自动停止做种（可在设置中按需开启持续做种）。
+
+### 4. Aria2 JSON-RPC 2.0 原生兼容（`purrdl-rpc`）
 - 无缝对接 **Aria2 Explorer**、**AriaNg**、油猴脚本等浏览器插件与第三方客户端。
-- 同时支持 **HTTP POST**（单条 / 批量）、**HTTP GET**（Base64 参数）、**WebSocket**（实时生命周期事件推送）与 `token:<secret>` 鉴权。
+- 同时支持 **HTTP POST**（单条 / 批量）、**HTTP GET**（Base64 参数）、**WebSocket**（实时生命周期事件推送）、`aria2.addTorrent` / 磁力推送与 `token:<secret>` 鉴权。
 
 ---
 
@@ -93,6 +98,7 @@ flowchart LR
 PurrDL/
 ├── crates/
 │   ├── purrdl-core/          # 下载核心引擎
+│   │   ├── src/bt/           # 按需惰性 BitTorrent / 磁力引擎（librqbit）
 │   │   ├── src/engine/       # 调度队列、事件广播与堆紧缩
 │   │   ├── src/worker/       # 探测、分片窃取池、多镜像调度、启发式学习、分段/对冲传输
 │   │   ├── src/storage.rs    # redb 崩溃安全持久化（任务、配置、域名画像）
@@ -101,9 +107,11 @@ PurrDL/
 │   ├── purrdl-rpc/           # Aria2 JSON-RPC 2.0 服务端（HTTP / GET / WebSocket）
 │   └── purrdl-gui/           # 单二进制双模式入口（守护进程 + GPUI 前端）
 │       ├── src/daemon.rs     # 无头 Win32 托盘守护进程与子进程管理
+│       ├── src/notify.rs     # 原生 Win32 系统通知与点击跳转（SetWindowSubclass）
+│       ├── src/autostart.rs  # Windows 登录自启动注册表同步
 │       ├── src/ipc/          # 鉴权本机 NDJSON IPC 服务端与零 Tokio 客户端
 │       ├── src/ui/           # 无边框标题栏、任务卡片、新建弹窗、懒加载设置页
-│       └── src/win32_window.rs # Win32 显隐、置顶与自定义窗口图标
+│       └── src/win32_window.rs # Win32 显隐、置顶、图标与 .torrent 文件选择器
 ├── docs/preview.png
 ├── Cargo.toml
 └── rust-toolchain.toml
@@ -123,10 +131,10 @@ PurrDL/
    ```
 
 <details>
-<summary>已支持的 22 个 Aria2 JSON-RPC 方法</summary>
+<summary>已支持的 23 个 Aria2 JSON-RPC 方法</summary>
 
-- 任务控制：`aria2.addUri`、`aria2.pause`、`aria2.forcePause`、`aria2.pauseAll`、`aria2.forcePauseAll`、`aria2.unpause`、`aria2.unpauseAll`、`aria2.remove`、`aria2.forceRemove`
-- 状态查询：`aria2.tellStatus`、`aria2.tellActive`、`aria2.tellWaiting`、`aria2.tellStopped`（支持 `keys` 过滤与负数 `offset`）、`aria2.getGlobalStat`
+- 任务控制：`aria2.addUri`（含 `magnet:?`）、`aria2.addTorrent`、`aria2.pause`、`aria2.forcePause`、`aria2.pauseAll`、`aria2.forcePauseAll`、`aria2.unpause`、`aria2.unpauseAll`、`aria2.remove`、`aria2.forceRemove`
+- 状态查询：`aria2.tellStatus`、`aria2.tellActive`、`aria2.tellWaiting`、`aria2.tellStopped`（支持 `keys` 过滤、负数 `offset` 与 BT `infoHash`/`bittorrent`/`uploadSpeed`）、`aria2.getGlobalStat`
 - 历史清理：`aria2.purgeDownloadResult`、`aria2.removeDownloadResult`
 - 配置与元信息：`aria2.getGlobalOption`、`aria2.changeGlobalOption`、`aria2.getVersion`、`aria2.getSessionInfo`
 - 系统批处理：`system.multicall`、`system.listMethods`
@@ -153,7 +161,7 @@ cargo build --release -p purrdl-gui
 # 严格 Clippy 静态检查
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 运行全部单元与集成测试（14 项）
+# 运行全部单元与集成测试（19 项）
 cargo test --workspace
 ```
 

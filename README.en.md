@@ -28,12 +28,12 @@ Electron / WebView download managers routinely hold 150–300 MB of RAM in the b
 
 | Metric | Measured | Notes |
 | :--- | ---: | :--- |
-| **Deep Background Idle (Private Commit)** | **3.45 MB** | `--ui` process exits after 30s hidden; GPU drivers completely unloaded |
-| **Background Working Set** | **15.84 MB** | Includes shared read-only Windows OS DLL pages |
+| **Deep Background Idle (Private Commit)** | **~4.6 MB** | `--ui` process & idle BT session exit cleanly; GPU drivers completely unloaded |
+| **Background Working Set** | **~16.9 MB** | Includes shared read-only Windows OS DLL pages |
 | **Background Thread Count** | **6** | Native Win32 tray message loop + 2-thread Tokio; 0% idle CPU |
 | **Warm Reopen Latency (within 30s)** | **10 ms** | Instant `SW_SHOW` restore during the hidden grace period |
 | **Cold Reopen Latency (from deep sleep)** | **231 ms** | Single-shot `Bootstrap` IPC + parallel event stream |
-| **Single-File Release Binary Size** | **14.62 MB** | Custom 29-icon static asset bundle + Fat LTO |
+| **Single-File Release Binary Size** | **17.96 MB** | HTTP heuristic engine + BitTorrent/DHT + 29-icon bundle + Fat LTO |
 
 ---
 
@@ -50,15 +50,20 @@ Electron / WebView download managers routinely hold 150–300 MB of RAM in the b
   - Windows NTFS sparse file preallocation (`FSCTL_SET_SPARSE`) + zero-overshoot recyclable 512 KiB write buffers + crash-safe batched 2s checkpoints;
   - Live-reconfigurable global and per-task token-bucket rate limiters.
 
-### 2. Native GPUI Frontend & Dual-Mode Low-Idle Runtime (`purrdl-gui`)
+### 2. Native GPUI Frontend, OS Notifications & Auto-Start (`purrdl-gui`)
 - **Single-Binary Dual-Mode**: Runs headless by default without initializing GPUI, Direct3D 11, or DirectWrite; spawns `purrdl.exe --ui` on demand whenever the window is opened.
 - **30-Second Warm-Reopen Grace Window**: Closing to the tray hides the window instantaneously (`SW_HIDE`) and pauses offscreen rendering; reopening within 30 seconds takes **10 ms**, while leaving it hidden past 30 seconds terminates `--ui` to return 100% of GPU/GUI RAM to the OS.
-- **Authenticated Loopback IPC**: Daemon and `--ui` communicate over `127.0.0.1:0` NDJSON with a per-session 128-bit random token passed via child environment variables — no Tokio runtime or `reqwest` needed in the UI process.
-- **Polished Desktop UX**: Frameless custom themed titlebar, one-click dark/light theme toggle, multi-segment real-time progress bar, clipboard URL auto-fill, and zero-polling system tray menu.
+- **Zero-Dependency Native OS Notifications**: The headless daemon fires Windows 10/11 native notifications for download completion, incoming Aria2 RPC pushes, and errors via `Shell_NotifyIconW(NIF_INFO)` (no Start Menu `.lnk` pollution; works even while `--ui` is closed). Clicking a completion notification opens the download folder and selects the file; clicking a push/error notification wakes the main window.
+- **One-Click Login Auto-Start**: Toggle silent `--minimized` startup on Windows login via `HKCU\...\Run` directly from Settings.
+- **Polished Desktop UX**: Frameless custom themed titlebar, one-click dark/light theme toggle, multi-segment real-time progress bar, clipboard HTTP / `magnet:?` auto-fill, native `.torrent` file picker, and zero-polling system tray menu.
 
-### 3. Native Aria2 JSON-RPC 2.0 Compatibility (`purrdl-rpc`)
+### 3. On-Demand Lazy BitTorrent / Magnet Engine (`librqbit`)
+- **Zero Idle Overhead**: `librqbit::Session` initializes lazily only when a BitTorrent or magnet task runs, and tears down automatically after 15 seconds with zero active BT tasks to restore ultra-low idle RAM.
+- **Full BT Workflow**: Supports `magnet:?` links, local `.torrent` files, DHT peer discovery, pause/resume/remove, live peers / seeders / upload speed telemetry, custom listen port & upload rate limits, and optional post-completion seeding (off by default).
+
+### 4. Native Aria2 JSON-RPC 2.0 Compatibility (`purrdl-rpc`)
 - Drop-in compatibility with **Aria2 Explorer**, **AriaNg**, Tampermonkey scripts, and other Aria2 browser extensions.
-- Supports **HTTP POST** (single & batch), **HTTP GET** (Base64 params), **WebSocket** (real-time lifecycle notifications), and `token:<secret>` authentication.
+- Supports **HTTP POST** (single & batch), **HTTP GET** (Base64 params), **WebSocket** (real-time lifecycle notifications), `aria2.addTorrent` / magnet pushes, and `token:<secret>` authentication.
 
 ---
 
@@ -93,6 +98,7 @@ flowchart LR
 PurrDL/
 ├── crates/
 │   ├── purrdl-core/          # Multi-threaded download engine
+│   │   ├── src/bt/           # On-demand lazy BitTorrent / Magnet engine (librqbit)
 │   │   ├── src/engine/       # Task scheduler, zero-idle broadcaster, heap compaction
 │   │   ├── src/worker/       # Probing, segment work-stealing pool, mirror pool, heuristics, transfer
 │   │   ├── src/storage.rs    # Crash-safe redb persistence (tasks, config, host profiles)
@@ -101,9 +107,11 @@ PurrDL/
 │   ├── purrdl-rpc/           # Aria2 JSON-RPC 2.0 server (HTTP / GET / WebSocket)
 │   └── purrdl-gui/           # Single-binary dual-mode app (daemon + GPUI frontend)
 │       ├── src/daemon.rs     # Headless Win32 tray daemon & child UI lifecycle
+│       ├── src/notify.rs     # Native Win32 notifications & click-to-open handler
+│       ├── src/autostart.rs  # Windows login auto-start registry sync
 │       ├── src/ipc/          # Authenticated loopback NDJSON server & zero-Tokio client
 │       ├── src/ui/           # Custom titlebar, task cards, new-task dialog, lazy settings view
-│       └── src/win32_window.rs # Win32 hide/show/focus & procedural HICON
+│       └── src/win32_window.rs # Win32 hide/show/focus, HICON & .torrent file picker
 ├── docs/preview.png
 ├── Cargo.toml
 └── rust-toolchain.toml
@@ -123,10 +131,10 @@ PurrDL/
    ```
 
 <details>
-<summary>22 Supported Aria2 JSON-RPC Methods</summary>
+<summary>23 Supported Aria2 JSON-RPC Methods</summary>
 
-- Task Control: `aria2.addUri`, `aria2.pause`, `aria2.forcePause`, `aria2.pauseAll`, `aria2.forcePauseAll`, `aria2.unpause`, `aria2.unpauseAll`, `aria2.remove`, `aria2.forceRemove`
-- Status Queries: `aria2.tellStatus`, `aria2.tellActive`, `aria2.tellWaiting`, `aria2.tellStopped` (supports `keys` filtering & negative `offset`), `aria2.getGlobalStat`
+- Task Control: `aria2.addUri` (including `magnet:?`), `aria2.addTorrent`, `aria2.pause`, `aria2.forcePause`, `aria2.pauseAll`, `aria2.forcePauseAll`, `aria2.unpause`, `aria2.unpauseAll`, `aria2.remove`, `aria2.forceRemove`
+- Status Queries: `aria2.tellStatus`, `aria2.tellActive`, `aria2.tellWaiting`, `aria2.tellStopped` (supports `keys` filtering, negative `offset`, and BT `infoHash`/`bittorrent`/`uploadSpeed`), `aria2.getGlobalStat`
 - History Cleanup: `aria2.purgeDownloadResult`, `aria2.removeDownloadResult`
 - Config & Metadata: `aria2.getGlobalOption`, `aria2.changeGlobalOption`, `aria2.getVersion`, `aria2.getSessionInfo`
 - System Batching: `system.multicall`, `system.listMethods`
@@ -153,7 +161,7 @@ cargo build --release -p purrdl-gui
 # Strict Clippy check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all unit & integration tests (14 tests)
+# Run all unit & integration tests (19 tests)
 cargo test --workspace
 ```
 
