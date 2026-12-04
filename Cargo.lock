@@ -6293,7 +6293,7 @@ dependencies = [
 
 [[package]]
 name = "purrdl-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6314,7 +6314,7 @@ dependencies = [
 
 [[package]]
 name = "purrdl-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-channel",
  "axum",
@@ -6339,7 +6339,7 @@ dependencies = [
 
 [[package]]
 name = "purrdl-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -6360,7 +6360,7 @@ dependencies = [
 
 [[package]]
 name = "purrdl-rpc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

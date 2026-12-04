@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/Mythos-404/PurrDL/compare/v0.2.0...v0.3.0) - 2026-12-05
+
+### Added
+
+- *(cli)* add standalone cross-platform `pdl` CLI with direct downloads, marquee filename scrolling, inverted status badges, orphan checkpoint pruning, and daemon RPC control
+- *(core)* add engine-level `FileConflictPolicy` (`Skip` / `Rename` / `Overwrite`), shared formatting helpers, and lock-free `rpc-endpoint.json` discovery
+- *(rpc)* wire Aria2 `allow-overwrite` / `auto-file-renaming` options and skipped task completion events
+- *(gui)* add file conflict policy selector in settings, skipped-file tray notifications, and RPC endpoint metadata sync
+
+### Other
+
+- *(ci)* bundle `pdl.exe` in Windows release archive and publish standalone Linux x64 CLI tarball
+
 ## [0.2.0](https://github.com/Mythos-404/PurrDL/compare/v0.1.0...v0.2.0) - 2026-12-02
 
 ### Added
