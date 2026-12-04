@@ -4,6 +4,7 @@ members = [
     "crates/purrdl-core",
     "crates/purrdl-rpc",
     "crates/purrdl-gui",
+    "crates/purrdl-cli",
 ]
 
 [workspace.package]
@@ -40,6 +41,9 @@ open = "5"
 tray-icon = "0.27"
 single-instance = "0.3"
 gpui-kit = { version = "0.11", default-features = false, features = ["component", "assets"] }
+clap = { version = "4", features = ["derive"] }
+console = "0.15"
+indicatif = "0.17"
 
 # Dev / test dependencies
 sha2 = "0.10"
