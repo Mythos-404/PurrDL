@@ -33,7 +33,7 @@
 | **后台常驻线程数** | **6** | 原生 Win32 托盘消息循环 + 2 线程 Tokio，空闲 0% CPU |
 | **热重开窗口耗时（关窗 30 秒内）** | **10 ms** | 隐藏宽限期内直接 `SW_SHOW` 瞬时恢复 |
 | **冷重开窗口耗时（深度休眠后）** | **231 ms** | 单次 `Bootstrap` IPC + 并行事件流拉起 |
-| **单文件 Release 体积** | **17.96 MB** | 含 HTTP 启发式引擎 + 完整 BitTorrent/DHT + 29 个必需 SVG 图标 + Fat LTO |
+| **单文件 Release 体积** | **17.96 MB / 7.48 MB** | 桌面端 `purrdl.exe` 17.96 MB；独立 CLI `pdl.exe` 仅 **7.48 MB**（含完整 HTTP + BT/DHT） |
 
 ---
 
@@ -64,6 +64,11 @@
 ### 4. Aria2 JSON-RPC 2.0 原生兼容（`purrdl-rpc`）
 - 无缝对接 **Aria2 Explorer**、**AriaNg**、油猴脚本等浏览器插件与第三方客户端。
 - 同时支持 **HTTP POST**（单条 / 批量）、**HTTP GET**（Base64 参数）、**WebSocket**（实时生命周期事件推送）、`aria2.addTorrent` / 磁力推送与 `token:<secret>` 鉴权。
+
+### 5. 跨平台独立命令行下载器 `pdl`（`purrdl-cli`）
+- **零 GUI 依赖、跨平台可用**：独立控制台二进制（Windows `pdl.exe` / Linux `pdl`），体积仅 **7.48 MB**，完美支持终端进度条、管道重定向、退出码与 `--json` 脚本输出。
+- **独立直连 + 断点续传**：`pdl <URL | magnet:? | file.torrent>` 直接调用 `purrdl-core` 前台高速下载，内置独立 `purrdl-cli.redb`（多终端并发自动平滑降级临时库，绝不与托盘守护进程冲突），按 `Ctrl+C` 优雅保存断点、重跑自动续传。
+- **后台守护进程联动**：支持 `-D/--daemon` 自动无锁发现本地 `purrdl.exe` 端口与密钥一键推送后台下载，以及 `pdl status [--watch]`、`pause`、`resume`、`rm`（支持 GID 前缀匹配）、`purge` 队列管理。
 
 ---
 
@@ -105,6 +110,7 @@ PurrDL/
 │   │   ├── src/writer.rs     # 无锁定位写盘与 NTFS 稀疏预分配
 │   │   └── src/limiter.rs    # 可热更新令牌桶限速器
 │   ├── purrdl-rpc/           # Aria2 JSON-RPC 2.0 服务端（HTTP / GET / WebSocket）
+│   ├── purrdl-cli/           # 跨平台独立命令行工具 pdl（直连下载 + 后台 RPC 管理）
 │   └── purrdl-gui/           # 单二进制双模式入口（守护进程 + GPUI 前端）
 │       ├── src/daemon.rs     # 无头 Win32 托盘守护进程与子进程管理
 │       ├── src/notify.rs     # 原生 Win32 系统通知与点击跳转（SetWindowSubclass）
@@ -143,6 +149,27 @@ PurrDL/
 
 ---
 
+## 命令行工具 `pdl` 速查
+
+```powershell
+# 前台直连下载（默认三层启发式多线程；支持 HTTP/HTTPS、magnet:?、本地 .torrent）
+pdl https://mirrors.tuna.tsinghua.edu.cn/speedtest/100mb.bin
+pdl "magnet:?xt=urn:btih:..." ./ubuntu.torrent -d D:\Downloads
+
+# 手动并发、限速、请求头、同名策略（默认跳过；-f 覆盖，--rename 重命名）与 JSON 脚本模式
+pdl https://example.com/file.iso -o custom.iso -s 16 --limit 5M -H "Cookie: sid=1" -f
+pdl -i urls.txt -j 4 --rename --json
+
+# 推送至后台托盘守护进程 & 终端队列管理（自动发现端口与 RPC Secret）
+pdl https://example.com/file.iso -D
+pdl status --watch
+pdl pause <gid前缀|all>
+pdl resume <gid前缀|all>
+pdl rm <gid前缀>
+```
+
+---
+
 ## 快速开始与源码构建
 
 ### 环境要求
@@ -155,13 +182,13 @@ PurrDL/
 # 开发模式运行
 cargo run -p purrdl-gui
 
-# 编译优化后的单文件 Release 版本（产物：target\release\purrdl.exe）
-cargo build --release -p purrdl-gui
+# 编译优化后的单文件 Release 版本（产物：target\release\purrdl.exe + pdl.exe）
+cargo build --release -p purrdl-gui -p purrdl-cli
 
 # 严格 Clippy 静态检查
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 运行全部单元与集成测试（19 项）
+# 运行全部单元与集成测试（27 项）
 cargo test --workspace
 ```
 

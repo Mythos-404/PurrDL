@@ -45,7 +45,7 @@ jobs:
         run: cargo test --workspace --locked
 
   linux-core:
-    name: Linux (Core & RPC)
+    name: Linux (Core, RPC & CLI)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -59,8 +59,8 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Clippy on core & RPC
-        run: cargo clippy -p purrdl-core -p purrdl-rpc --all-targets --locked -- -D warnings
+      - name: Run Clippy on core, RPC & CLI
+        run: cargo clippy -p purrdl-core -p purrdl-rpc -p purrdl-cli --all-targets --locked -- -D warnings
 
-      - name: Run tests on core & RPC
-        run: cargo test -p purrdl-core -p purrdl-rpc --locked
+      - name: Run tests on core, RPC & CLI
+        run: cargo test -p purrdl-core -p purrdl-rpc -p purrdl-cli --locked

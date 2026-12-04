@@ -56,8 +56,8 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build release binary
-        run: cargo build --release -p purrdl-gui --locked
+      - name: Build release binaries (GUI + CLI)
+        run: cargo build --release -p purrdl-gui -p purrdl-cli --locked
 
       - name: Package portable archive and checksums
         shell: pwsh
@@ -79,27 +79,31 @@ jobs:
           $checksumPath = Join-Path "dist" "SHA256SUMS.txt"
 
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item -Path "target\release\purrdl.exe" -Destination $stageDir
+          Copy-Item -Path "target\release\purrdl.exe", "target\release\pdl.exe" -Destination $stageDir
           Copy-Item -Path "README.md", "README.en.md", "LICENSE" -Destination $stageDir
 
           Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
 
-          $exeHash = (Get-FileHash -Path "target\release\purrdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $guiHash = (Get-FileHash -Path "target\release\purrdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $cliHash = (Get-FileHash -Path "target\release\pdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           @(
             "$zipHash  $bundleName.zip"
-            "$exeHash  purrdl.exe"
+            "$guiHash  purrdl.exe"
+            "$cliHash  pdl.exe"
           ) | Set-Content -Path $checksumPath -Encoding ascii
 
-          $exeMb = [math]::Round((Get-Item "target\release\purrdl.exe").Length / 1MB, 2)
+          $guiMb = [math]::Round((Get-Item "target\release\purrdl.exe").Length / 1MB, 2)
+          $cliMb = [math]::Round((Get-Item "target\release\pdl.exe").Length / 1MB, 2)
           $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
 
           @(
-            "### PurrDL Release Artifacts (``$tag``)"
+            "### PurrDL Windows Release Artifacts (``$tag``)"
             ""
             "| Artifact | Size | SHA256 |"
             "| :--- | ---: | :--- |"
-            "| ``purrdl.exe`` | $exeMb MB | ``$exeHash`` |"
+            "| ``purrdl.exe`` | $guiMb MB | ``$guiHash`` |"
+            "| ``pdl.exe`` | $cliMb MB | ``$cliHash`` |"
             "| ``$bundleName.zip`` | $zipMb MB | ``$zipHash`` |"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -119,13 +123,95 @@ jobs:
             ${{ env.CHECKSUM_PATH }}
           retention-days: 14
 
-      - name: Publish GitHub Release
+      - name: Publish Windows assets to GitHub Release
         if: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
+          name: PurrDL ${{ env.RELEASE_TAG }}
           prerelease: ${{ env.IS_PRERELEASE == 'true' }}
           generate_release_notes: ${{ inputs.tag == '' }}
           files: |
             ${{ env.ZIP_PATH }}
+            ${{ env.CHECKSUM_PATH }}
+
+  release-linux-cli:
+    name: Build & Release CLI (Linux x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-cli
+
+      - name: Run core, RPC & CLI tests
+        run: cargo test -p purrdl-core -p purrdl-rpc -p purrdl-cli --locked
+
+      - name: Build release CLI binary
+        run: cargo build --release -p purrdl-cli --locked
+
+      - name: Package Linux CLI tarball and checksums
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="dev-${GITHUB_SHA:0:7}"
+          fi
+
+          target="x86_64-unknown-linux-gnu"
+          bundle_name="pdl-${tag}-${target}"
+          stage_dir="dist/${bundle_name}"
+          tar_path="dist/${bundle_name}.tar.gz"
+          checksum_path="dist/SHA256SUMS-linux-cli.txt"
+
+          mkdir -p "$stage_dir"
+          cp target/release/pdl README.md README.en.md LICENSE "$stage_dir/"
+          tar -czf "$tar_path" -C "$stage_dir" .
+
+          bin_hash=$(sha256sum target/release/pdl | awk '{print $1}')
+          tar_hash=$(sha256sum "$tar_path" | awk '{print $1}')
+          printf '%s  %s.tar.gz\n%s  pdl\n' "$tar_hash" "$bundle_name" "$bin_hash" > "$checksum_path"
+
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "TAR_PATH=$tar_path" >> "$GITHUB_ENV"
+          echo "CHECKSUM_PATH=$checksum_path" >> "$GITHUB_ENV"
+          if [[ "$tag" =~ -(alpha|beta|rc) ]]; then
+            echo "IS_PRERELEASE=true" >> "$GITHUB_ENV"
+          else
+            echo "IS_PRERELEASE=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload workflow artifact (manual dispatch)
+        if: ${{ inputs.tag == '' && !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdl-linux-x64
+          path: |
+            ${{ env.TAR_PATH }}
+            ${{ env.CHECKSUM_PATH }}
+          retention-days: 14
+
+      - name: Publish Linux CLI assets to GitHub Release
+        if: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: PurrDL ${{ env.RELEASE_TAG }}
+          prerelease: ${{ env.IS_PRERELEASE == 'true' }}
+          generate_release_notes: ${{ inputs.tag == '' }}
+          files: |
+            ${{ env.TAR_PATH }}
             ${{ env.CHECKSUM_PATH }}

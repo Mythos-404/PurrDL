@@ -19,6 +19,10 @@ name = "purrdl-rpc"
 release = false
 
 [[package]]
+name = "purrdl-cli"
+release = false
+
+[[package]]
 name = "purrdl-gui"
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
@@ -26,4 +30,4 @@ git_release_enable = true
 git_release_name = "PurrDL v{{ version }}"
 changelog_update = true
 changelog_path = "CHANGELOG.md"
-changelog_include = ["purrdl-core", "purrdl-rpc"]
+changelog_include = ["purrdl-core", "purrdl-rpc", "purrdl-cli"]

@@ -33,7 +33,7 @@ Electron / WebView download managers routinely hold 150–300 MB of RAM in the b
 | **Background Thread Count** | **6** | Native Win32 tray message loop + 2-thread Tokio; 0% idle CPU |
 | **Warm Reopen Latency (within 30s)** | **10 ms** | Instant `SW_SHOW` restore during the hidden grace period |
 | **Cold Reopen Latency (from deep sleep)** | **231 ms** | Single-shot `Bootstrap` IPC + parallel event stream |
-| **Single-File Release Binary Size** | **17.96 MB** | HTTP heuristic engine + BitTorrent/DHT + 29-icon bundle + Fat LTO |
+| **Single-File Release Binary Size** | **17.96 MB / 7.48 MB** | Desktop `purrdl.exe` 17.96 MB; standalone CLI `pdl.exe` **7.48 MB** (HTTP + BT/DHT) |
 
 ---
 
@@ -64,6 +64,11 @@ Electron / WebView download managers routinely hold 150–300 MB of RAM in the b
 ### 4. Native Aria2 JSON-RPC 2.0 Compatibility (`purrdl-rpc`)
 - Drop-in compatibility with **Aria2 Explorer**, **AriaNg**, Tampermonkey scripts, and other Aria2 browser extensions.
 - Supports **HTTP POST** (single & batch), **HTTP GET** (Base64 params), **WebSocket** (real-time lifecycle notifications), `aria2.addTorrent` / magnet pushes, and `token:<secret>` authentication.
+
+### 5. Cross-Platform Standalone CLI `pdl` (`purrdl-cli`)
+- **Zero-GUI, Cross-Platform Binary**: Pure console binary (`pdl.exe` on Windows, `pdl` on Linux/macOS) at just **7.48 MB**, with native TTY multi-progress bars, exit codes, and `--json` output for scripting.
+- **Direct Mode + Crash-Safe Resume**: `pdl <URL | magnet:? | file.torrent>` runs `purrdl-core` directly in the terminal with its own `purrdl-cli.redb` (falling back seamlessly to an ephemeral DB when multiple terminals run concurrently). Pressing `Ctrl+C` flushes durable checkpoints for automatic resume on the next run.
+- **Background Daemon Integration**: Pass `-D`/`--daemon` to push tasks straight to the running tray daemon via lock-free RPC endpoint discovery, or manage the queue with `pdl status [--watch]`, `pause`, `resume`, `rm` (supports GID prefixes), and `purge`.
 
 ---
 
@@ -105,6 +110,7 @@ PurrDL/
 │   │   ├── src/writer.rs     # Lock-free positional writer & NTFS sparse preallocation
 │   │   └── src/limiter.rs    # Live-reconfigurable token-bucket rate limiter
 │   ├── purrdl-rpc/           # Aria2 JSON-RPC 2.0 server (HTTP / GET / WebSocket)
+│   ├── purrdl-cli/           # Cross-platform standalone CLI `pdl` (direct + daemon RPC)
 │   └── purrdl-gui/           # Single-binary dual-mode app (daemon + GPUI frontend)
 │       ├── src/daemon.rs     # Headless Win32 tray daemon & child UI lifecycle
 │       ├── src/notify.rs     # Native Win32 notifications & click-to-open handler
@@ -143,6 +149,27 @@ PurrDL/
 
 ---
 
+## CLI Quick Reference (`pdl`)
+
+```powershell
+# Direct download (heuristic multi-threaded by default; supports HTTP/HTTPS, magnet:?, .torrent)
+pdl https://mirrors.tuna.tsinghua.edu.cn/speedtest/100mb.bin
+pdl "magnet:?xt=urn:btih:..." ./ubuntu.torrent -d D:\Downloads
+
+# Fixed splits, rate limit, headers, conflict policy (default skip; -f overwrite, --rename suffix) & JSON
+pdl https://example.com/file.iso -o custom.iso -s 16 --limit 5M -H "Cookie: sid=1" -f
+pdl -i urls.txt -j 4 --rename --json
+
+# Push to running background daemon & manage queue (auto-discovers RPC port & secret)
+pdl https://example.com/file.iso -D
+pdl status --watch
+pdl pause <gid-prefix|all>
+pdl resume <gid-prefix|all>
+pdl rm <gid-prefix>
+```
+
+---
+
 ## Getting Started & Building from Source
 
 ### Prerequisites
@@ -155,13 +182,13 @@ PurrDL/
 # Run in development mode
 cargo run -p purrdl-gui
 
-# Build optimized single-file release binary (output: target\release\purrdl.exe)
-cargo build --release -p purrdl-gui
+# Build optimized single-file release binaries (outputs: target\release\purrdl.exe & pdl.exe)
+cargo build --release -p purrdl-gui -p purrdl-cli
 
 # Strict Clippy check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all unit & integration tests (19 tests)
+# Run all unit & integration tests (27 tests)
 cargo test --workspace
 ```
 
