@@ -45,6 +45,15 @@ pub fn format_complete_notification(filename: &str, size_text: &str) -> (String,
     ("下载完成 · PurrDL".to_string(), body)
 }
 
+pub fn format_skipped_notification(filename: &str, size_text: &str) -> (String, String) {
+    let body = if size_text.is_empty() {
+        format!("{filename} 已存在，已跳过\n点击打开所在目录")
+    } else {
+        format!("{filename}（{size_text}）已存在，已跳过\n点击打开所在目录")
+    };
+    ("文件已存在 · PurrDL".to_string(), body)
+}
+
 pub fn format_rpc_push_notification(filename: &str) -> (String, String) {
     (
         "收到远程下载推送 · PurrDL".to_string(),

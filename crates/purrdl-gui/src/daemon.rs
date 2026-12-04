@@ -5,7 +5,7 @@ use crate::format::format_bytes;
 use crate::ipc::{DaemonCallbacks, ENV_IPC_PORT, ENV_IPC_TOKEN, IpcPush, IpcServerHandle};
 use crate::notify::{self, NotifyClickAction};
 use crate::tray::{TrayCommand, init_tray_icon};
-use purrdl_core::{AppConfig, EngineEvent, EngineHandle, TaskId};
+use purrdl_core::{AppConfig, EngineEvent, EngineHandle, RpcEndpointInfo, TaskId};
 use purrdl_rpc::RpcServerHandle;
 use single_instance::SingleInstance;
 use std::io::Write;
@@ -33,6 +33,7 @@ impl DaemonContext {
 
         let cfg = self.engine.get_config();
         if !cfg.rpc_enabled {
+            RpcEndpointInfo::remove_default();
             if let Ok(mut s) = self.rpc_status.lock() {
                 *s = "RPC 已关闭".to_string();
             }
@@ -81,6 +82,13 @@ impl DaemonContext {
         match result {
             Ok(handle) => {
                 let addr = handle.local_addr;
+                let endpoint = RpcEndpointInfo {
+                    url: format!("http://{addr}/jsonrpc"),
+                    secret: cfg.rpc_secret.clone(),
+                };
+                if let Err(err) = endpoint.save_default() {
+                    tracing::warn!("failed to write rpc-endpoint.json: {err}");
+                }
                 if let Ok(mut guard) = self.rpc_server.lock() {
                     *guard = Some(handle);
                 }
@@ -89,6 +97,7 @@ impl DaemonContext {
                 }
             }
             Err(err) => {
+                RpcEndpointInfo::remove_default();
                 tracing::error!("failed to bind Aria2 JSON-RPC on {listen_addr}: {err}");
                 if let Ok(mut s) = self.rpc_status.lock() {
                     *s = format!("RPC 启动失败 ({listen_addr})");
@@ -98,6 +107,7 @@ impl DaemonContext {
     }
 
     fn shutdown_all(&self) {
+        RpcEndpointInfo::remove_default();
         if let Ok(mut guard) = self.rpc_server.lock()
             && let Some(old) = guard.take()
         {
@@ -261,6 +271,26 @@ fn spawn_notification_listener(
                         wake_loop();
                     }
                 }
+                EngineEvent::TaskSkipped {
+                    path,
+                    filename,
+                    total_length,
+                    ..
+                } => {
+                    let cfg = engine.get_config();
+                    if cfg.notify_on_complete {
+                        let size_text = format_bytes(total_length);
+                        let (title, body) =
+                            notify::format_skipped_notification(&filename, &size_text);
+                        let _ = cmd_tx.try_send(TrayCommand::Notify {
+                            title,
+                            body,
+                            is_error: false,
+                            click_action: NotifyClickAction::OpenDownloadDir { path },
+                        });
+                        wake_loop();
+                    }
+                }
                 EngineEvent::TaskError { id, message } => {
                     let cfg = engine.get_config();
                     if cfg.notify_on_error {
@@ -347,10 +377,13 @@ fn terminate_ui_child(ui_child: &mut Option<Child>) {
 }
 
 fn notify_existing_instance() {
-    let addr_str = purrdl_core::storage::Storage::open(AppConfig::default_db_path())
-        .ok()
-        .and_then(|s| s.load_config().ok().flatten())
-        .map(|c| c.rpc_listen_addr)
+    let addr_str = RpcEndpointInfo::load_default()
+        .and_then(|info| {
+            info.url
+                .strip_prefix("http://")
+                .and_then(|rest| rest.split('/').next())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "127.0.0.1:6800".to_string());
 
     let Ok(addr) = addr_str.parse::<SocketAddr>() else {

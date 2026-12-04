@@ -211,12 +211,19 @@ fn dispatch_ipc_request(
             restart_rpc,
         } => {
             let auto_start = config.auto_start;
+            let rpc_enabled = config.rpc_enabled;
+            let rpc_secret = config.rpc_secret.clone();
             match engine.update_config(*config) {
                 Ok(()) => {
                     callbacks.sync_autostart(auto_start);
                     if restart_rpc {
                         callbacks.restart_rpc_server();
                         let _ = ui_push_tx.send(IpcPush::RpcStatus(callbacks.rpc_status_text()));
+                    } else if rpc_enabled
+                        && let Some(mut info) = purrdl_core::RpcEndpointInfo::load_default()
+                    {
+                        info.secret = rpc_secret;
+                        let _ = info.save_default();
                     }
                     IpcReply::Ok
                 }
