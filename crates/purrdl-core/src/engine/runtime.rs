@@ -342,6 +342,26 @@ fn handle_task_finished(
                         filename: final_filename,
                     });
                 }
+                Ok(DownloadOutcome::Skipped {
+                    final_filename,
+                    total_length,
+                }) => {
+                    entry.record.filename = final_filename.clone();
+                    entry.record.total_length = Some(total_length);
+                    entry.record.completed_length = total_length;
+                    entry.record.segments = Vec::new();
+                    entry.record.torrent_bytes = None;
+                    entry.record.status = TaskStatus::Complete;
+                    entry.record.error_message = None;
+                    inc_stopped = true;
+                    record_to_save = Some(entry.record.clone());
+                    event_to_send = Some(EngineEvent::TaskSkipped {
+                        id: task_id.clone(),
+                        path: entry.record.target_path(),
+                        filename: final_filename,
+                        total_length,
+                    });
+                }
                 Ok(DownloadOutcome::Paused {
                     completed_length,
                     segments,

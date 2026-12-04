@@ -21,6 +21,15 @@ pub enum CloseAction {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FileConflictPolicy {
+    #[default]
+    Rename,
+    Skip,
+    Overwrite,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -59,6 +68,8 @@ pub struct AppConfig {
     pub bt_seed_after_complete: bool,
     /// Bytes/sec upload limit for BitTorrent, 0 = unlimited.
     pub bt_max_upload_limit: u64,
+    /// Action when a target filename already exists on disk.
+    pub file_conflict_policy: FileConflictPolicy,
 }
 
 impl Default for AppConfig {
@@ -93,6 +104,7 @@ impl Default for AppConfig {
             bt_listen_port: 0,
             bt_seed_after_complete: false,
             bt_max_upload_limit: 0,
+            file_conflict_policy: FileConflictPolicy::Rename,
         }
     }
 }
@@ -106,6 +118,14 @@ impl AppConfig {
 
     pub fn default_db_path() -> PathBuf {
         Self::default_data_dir().join("purrdl.redb")
+    }
+
+    pub fn cli_db_path() -> PathBuf {
+        Self::default_data_dir().join("purrdl-cli.redb")
+    }
+
+    pub fn rpc_endpoint_path() -> PathBuf {
+        Self::default_data_dir().join("rpc-endpoint.json")
     }
 
     pub fn normalized(mut self) -> Self {
@@ -124,5 +144,43 @@ impl AppConfig {
             self.proxy = None;
         }
         self
+    }
+}
+
+/// Lock-free runtime discovery file written by the desktop daemon so the CLI
+/// and secondary instances can locate the active Aria2 JSON-RPC endpoint without
+/// contending on `purrdl.redb`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcEndpointInfo {
+    pub url: String,
+    #[serde(default)]
+    pub secret: String,
+}
+
+impl RpcEndpointInfo {
+    pub fn save_default(&self) -> std::io::Result<()> {
+        let path = AppConfig::rpc_endpoint_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let data = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, data)?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::copy(&tmp, &path);
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+
+    pub fn load_default() -> Option<Self> {
+        let path = AppConfig::rpc_endpoint_path();
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn remove_default() {
+        let _ = std::fs::remove_file(AppConfig::rpc_endpoint_path());
     }
 }

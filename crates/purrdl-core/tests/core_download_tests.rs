@@ -633,3 +633,133 @@ async fn adaptive_multi_mirror_fails_over_and_prefers_fast_mirror() {
     );
     engine.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_conflict_policy_skip_rename_and_overwrite() {
+    use purrdl_core::FileConflictPolicy;
+
+    let remote_data = vec![0x5Au8; 32 * 1024];
+    let url = spawn_test_server(TestServerState {
+        data: Arc::new(remote_data.clone()),
+        supports_range: true,
+        throttle_first_range_ms: 0,
+    })
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    // `spawn_test_server` advertises `Content-Disposition: filename="verified_payload.bin"`.
+    let existing = tmp.path().join("verified_payload.bin");
+    std::fs::write(&existing, b"original-content").unwrap();
+
+    let engine = EngineHandle::start(
+        tmp.path().join("conflict.redb"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let events = engine.subscribe();
+
+    // 1. Skip preserves existing file and emits TaskSkipped (proving Content-Disposition is respected)
+    let skip_id = engine
+        .add_uri(
+            vec![url.clone()],
+            TaskOptions {
+                dir: Some(tmp.path().to_path_buf()),
+                conflict_policy: Some(FileConflictPolicy::Skip),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let skipped_len = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap() {
+                EngineEvent::TaskSkipped {
+                    id,
+                    filename,
+                    total_length,
+                    ..
+                } if id == skip_id => {
+                    assert_eq!(filename, "verified_payload.bin");
+                    return total_length;
+                }
+                EngineEvent::TaskCompleted { id, .. } if id == skip_id => {
+                    panic!("expected TaskSkipped, got TaskCompleted");
+                }
+                EngineEvent::TaskError { id, message } if id == skip_id => {
+                    panic!("skip task errored: {message}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for TaskSkipped");
+    assert_eq!(skipped_len, b"original-content".len() as u64);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"original-content");
+
+    // 2. Rename creates `verified_payload (1).bin` without touching original
+    let rename_id = engine
+        .add_uri(
+            vec![url.clone()],
+            TaskOptions {
+                dir: Some(tmp.path().to_path_buf()),
+                conflict_policy: Some(FileConflictPolicy::Rename),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let renamed_name = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap() {
+                EngineEvent::TaskCompleted { id, filename, .. } if id == rename_id => {
+                    return filename;
+                }
+                EngineEvent::TaskError { id, message } if id == rename_id => {
+                    panic!("rename task errored: {message}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for rename");
+    assert_eq!(renamed_name, "verified_payload (1).bin");
+    assert_eq!(
+        std::fs::read(tmp.path().join("verified_payload (1).bin")).unwrap(),
+        remote_data
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"original-content");
+
+    // 3. Overwrite replaces original `verified_payload.bin`
+    let overwrite_id = engine
+        .add_uri(
+            vec![url],
+            TaskOptions {
+                dir: Some(tmp.path().to_path_buf()),
+                conflict_policy: Some(FileConflictPolicy::Overwrite),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let overwritten_name = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap() {
+                EngineEvent::TaskCompleted { id, filename, .. } if id == overwrite_id => {
+                    return filename;
+                }
+                EngineEvent::TaskError { id, message } if id == overwrite_id => {
+                    panic!("overwrite task errored: {message}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for overwrite");
+    assert_eq!(overwritten_name, "verified_payload.bin");
+    assert_eq!(std::fs::read(&existing).unwrap(), remote_data);
+
+    engine.shutdown();
+}

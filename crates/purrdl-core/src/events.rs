@@ -13,6 +13,12 @@ pub enum EngineEvent {
         path: PathBuf,
         filename: String,
     },
+    TaskSkipped {
+        id: TaskId,
+        path: PathBuf,
+        filename: String,
+        total_length: u64,
+    },
     TaskError {
         id: TaskId,
         message: String,

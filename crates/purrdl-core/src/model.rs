@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, FileConflictPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -161,6 +161,8 @@ pub struct TaskOptions {
     pub proxy: Option<String>,
     /// Bytes/sec (`None` inherits global default, `Some(0)` = unlimited).
     pub max_download_limit: Option<u64>,
+    /// `None` inherits `AppConfig::file_conflict_policy`.
+    pub conflict_policy: Option<FileConflictPolicy>,
     pub pause_on_add: bool,
 }
 
