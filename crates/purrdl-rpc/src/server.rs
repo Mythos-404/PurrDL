@@ -240,11 +240,13 @@ async fn handle_ws_connection(
                     "method": "aria2.onDownloadPause",
                     "params": [{ "gid": id.as_str() }]
                 })),
-                EngineEvent::TaskCompleted { id, .. } => Some(json!({
-                    "jsonrpc": "2.0",
-                    "method": "aria2.onDownloadComplete",
-                    "params": [{ "gid": id.as_str() }]
-                })),
+                EngineEvent::TaskCompleted { id, .. } | EngineEvent::TaskSkipped { id, .. } => {
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "method": "aria2.onDownloadComplete",
+                        "params": [{ "gid": id.as_str() }]
+                    }))
+                }
                 EngineEvent::TaskError { id, .. } => Some(json!({
                     "jsonrpc": "2.0",
                     "method": "aria2.onDownloadError",

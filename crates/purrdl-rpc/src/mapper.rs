@@ -1,4 +1,6 @@
-use purrdl_core::{AppConfig, GlobalStats, TaskOptions, TaskSnapshot, TaskStatus};
+use purrdl_core::{
+    AppConfig, FileConflictPolicy, GlobalStats, TaskOptions, TaskSnapshot, TaskStatus,
+};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -145,12 +147,17 @@ pub fn parse_aria2_task_options(map: &Map<String, Value>) -> TaskOptions {
         opts.max_download_limit = Some(limit);
     }
     if let Some(pause_val) = map.get("pause") {
-        opts.pause_on_add = match pause_val {
-            Value::Bool(b) => *b,
-            Value::String(s) => s.eq_ignore_ascii_case("true"),
-            _ => false,
-        };
+        opts.pause_on_add = parse_aria2_bool(pause_val).unwrap_or(false);
     }
+
+    let allow_overwrite = map.get("allow-overwrite").and_then(parse_aria2_bool);
+    let auto_renaming = map.get("auto-file-renaming").and_then(parse_aria2_bool);
+    opts.conflict_policy = match (allow_overwrite, auto_renaming) {
+        (Some(true), _) => Some(FileConflictPolicy::Overwrite),
+        (Some(false), Some(false)) | (None, Some(false)) => Some(FileConflictPolicy::Skip),
+        (_, Some(true)) => Some(FileConflictPolicy::Rename),
+        _ => None,
+    };
 
     // `header` in Aria2 can be a single "Name: Value" string or an array of such strings.
     if let Some(header_val) = map.get("header") {
@@ -243,6 +250,15 @@ fn str_opt(map: &Map<String, Value>, key: &str) -> Option<String> {
     match map.get(key) {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_aria2_bool(val: &Value) -> Option<bool> {
+    match val {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) if s.eq_ignore_ascii_case("true") => Some(true),
+        Value::String(s) if s.eq_ignore_ascii_case("false") => Some(false),
         _ => None,
     }
 }
