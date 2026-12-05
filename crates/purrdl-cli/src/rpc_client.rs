@@ -1,4 +1,5 @@
-use crate::cli::{DownloadArgs, DownloadTarget, parse_headers};
+use crate::cli::DownloadArgs;
+use crate::input_file::{DownloadTarget, TargetSpec, parse_headers};
 use crate::status_table::print_daemon_status;
 use base64::Engine as _;
 use console::style;
@@ -111,12 +112,12 @@ impl RpcClient {
 
     pub async fn push_targets(
         &self,
-        targets: Vec<DownloadTarget>,
+        targets: Vec<TargetSpec>,
         args: &DownloadArgs,
         json_mode: bool,
         quiet: bool,
     ) -> ExitCode {
-        let headers = match parse_headers(&args.headers) {
+        let base_headers = match parse_headers(&args.headers, args.cookie.as_deref()) {
             Ok(h) => h,
             Err(err) => {
                 eprintln!("错误: {err}");
@@ -128,32 +129,44 @@ impl RpcClient {
         let mut pushed = Vec::new();
         let mut failed = 0usize;
 
-        for target in targets {
+        for spec in targets {
             let mut opts = Map::new();
-            if let Some(ref dir) = args.dir {
+            if let Some(dir) = spec.dir.as_ref().or(args.dir.as_ref()) {
                 opts.insert("dir".into(), json!(dir.to_string_lossy()));
             }
-            if !multi && let Some(ref out) = args.out {
+            if let Some(out) = spec
+                .out
+                .as_ref()
+                .or_else(|| (!multi).then_some(args.out.as_ref()).flatten())
+            {
                 opts.insert("out".into(), json!(out));
             }
-            if let Some(splits) = args.splits {
+            if let Some(splits) = spec.splits.or(args.splits) {
                 opts.insert("split".into(), json!(splits.to_string()));
             }
             if let Some(limit) = args.limit {
                 opts.insert("max-download-limit".into(), json!(limit.to_string()));
             }
-            if let Some(ref referer) = args.referer {
+            if let Some(referer) = spec.referer.as_ref().or(args.referer.as_ref()) {
                 opts.insert("referer".into(), json!(referer));
             }
-            if let Some(ref ua) = args.user_agent {
+            if let Some(ua) = spec.user_agent.as_ref().or(args.user_agent.as_ref()) {
                 opts.insert("user-agent".into(), json!(ua));
             }
-            if let Some(ref proxy) = args.proxy {
+            if !args.no_proxy
+                && let Some(ref proxy) = args.proxy
+            {
                 opts.insert("all-proxy".into(), json!(proxy));
             }
-            if !headers.is_empty() {
-                let header_lines: Vec<String> =
-                    headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            let mut merged_headers = base_headers.clone();
+            for (k, v) in &spec.headers {
+                merged_headers.insert(k.clone(), v.clone());
+            }
+            if !merged_headers.is_empty() {
+                let header_lines: Vec<String> = merged_headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect();
                 opts.insert("header".into(), json!(header_lines));
             }
             if let Some(policy) = args.explicit_conflict_policy() {
@@ -173,7 +186,7 @@ impl RpcClient {
                 }
             }
 
-            let res = match target {
+            let res = match spec.target {
                 DownloadTarget::Uri(url) => self
                     .call("aria2.addUri", vec![json!([url]), Value::Object(opts)])
                     .await

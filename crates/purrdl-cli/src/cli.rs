@@ -1,9 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use purrdl_core::FileConflictPolicy;
-use purrdl_core::bt::is_magnet_url;
 use purrdl_core::format::parse_size;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -87,7 +85,7 @@ pub struct DownloadArgs {
     /// 下载目标：HTTP/HTTPS 链接、magnet:? 磁力链接或本地 .torrent 文件路径
     pub targets: Vec<String>,
 
-    /// 从文本文件读取批量链接（每行一条，支持 `#` 注释）
+    /// 从文本文件读取批量链接（支持 `#` 注释及 aria2 缩进式 dir/out/referer/header 局部选项）
     #[arg(short = 'i', long)]
     pub input_file: Option<PathBuf>,
 
@@ -111,9 +109,21 @@ pub struct DownloadArgs {
     #[arg(long, value_enum, conflicts_with_all = ["force", "rename"])]
     pub on_conflict: Option<ConflictArg>,
 
+    /// 忽略并清除本地未完成断点，从头重新下载
+    #[arg(long)]
+    pub no_resume: bool,
+
     /// 手动指定固定并发线程数 (1-32；指定后自动关闭启发式)
     #[arg(short = 's', long, value_parser = clap::value_parser!(u64).range(1..=32))]
     pub splits: Option<u64>,
+
+    /// 启发式动态并发最大线程上限 (2-32；保持启发式开启)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u64).range(2..=32),
+        conflicts_with_all = ["splits", "no_heuristic"]
+    )]
+    pub max_splits: Option<u64>,
 
     /// 关闭三层启发式自动并发，回退固定线程模式
     #[arg(long)]
@@ -122,6 +132,18 @@ pub struct DownloadArgs {
     /// 最大同时下载任务数 (1-32)
     #[arg(short = 'j', long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=32))]
     pub max_concurrent: u64,
+
+    /// 连接与读取停滞超时秒数 (3-300，默认 12)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(3..=300))]
+    pub timeout: Option<u64>,
+
+    /// 单任务失败后的自动重试次数 (0-20，默认 0)
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=20))]
+    pub retries: u64,
+
+    /// 任务重试等待秒数 (0-60，默认 2)
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(0..=60))]
+    pub retry_wait: u64,
 
     /// 下载限速，例如 512K、5M、0（不限速）
     #[arg(long, value_parser = parse_size)]
@@ -143,21 +165,29 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub bt_port: Option<u16>,
 
-    /// 自定义 HTTP 请求头（可重复传入），例如 -H "Cookie: sid=1"
+    /// 自定义 HTTP 请求头（可重复传入），例如 -H "Authorization: Bearer ..."
     #[arg(short = 'H', long = "header")]
     pub headers: Vec<String>,
 
+    /// 便捷传入 HTTP Cookie（等价于 -H "Cookie: ..."）
+    #[arg(short = 'b', long)]
+    pub cookie: Option<String>,
+
     /// 自定义 HTTP Referer
-    #[arg(long)]
+    #[arg(short = 'e', long)]
     pub referer: Option<String>,
 
     /// 自定义 User-Agent
-    #[arg(long)]
+    #[arg(short = 'A', long)]
     pub user_agent: Option<String>,
 
     /// 代理地址，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080
-    #[arg(long)]
+    #[arg(short = 'x', long, conflicts_with = "no_proxy")]
     pub proxy: Option<String>,
+
+    /// 显式禁用代理（绕过系统代理与环境变量代理）
+    #[arg(long, conflicts_with = "proxy")]
+    pub no_proxy: bool,
 
     /// 推送到后台运行中的 PurrDL 守护进程（通过 Aria2 JSON-RPC）
     #[arg(short = 'D', long)]
@@ -182,131 +212,5 @@ impl DownloadArgs {
     pub fn conflict_policy(&self) -> FileConflictPolicy {
         self.explicit_conflict_policy()
             .unwrap_or(FileConflictPolicy::Skip)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DownloadTarget {
-    Uri(String),
-    TorrentFile(PathBuf),
-}
-
-pub fn resolve_targets(
-    raw_targets: &[String],
-    input_file: Option<&Path>,
-) -> Result<Vec<DownloadTarget>, String> {
-    let mut raw_list: Vec<String> = raw_targets.to_vec();
-
-    if let Some(path) = input_file {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("无法读取链接清单文件 {}: {e}", path.display()))?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                raw_list.push(trimmed.to_string());
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(raw_list.len());
-    for raw in raw_list {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        out.push(classify_target(trimmed)?);
-    }
-    Ok(out)
-}
-
-pub fn classify_target(raw: &str) -> Result<DownloadTarget, String> {
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || is_magnet_url(raw) {
-        return Ok(DownloadTarget::Uri(raw.to_string()));
-    }
-
-    let path = PathBuf::from(raw);
-    let is_torrent_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
-
-    if is_torrent_ext {
-        if !path.is_file() {
-            return Err(format!("找不到本地种子文件: {}", path.display()));
-        }
-        return Ok(DownloadTarget::TorrentFile(path));
-    }
-
-    Err(format!(
-        "不支持的下载目标 '{raw}'（仅支持 http://、https://、magnet:? 或本地 .torrent 文件）"
-    ))
-}
-
-pub fn parse_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>, String> {
-    let mut map = BTreeMap::new();
-    for line in raw_headers {
-        let Some((k, v)) = line.split_once(':') else {
-            return Err(format!("无效请求头 '{line}'（格式应为 \"Name: Value\"）"));
-        };
-        let key = k.trim();
-        let val = v.trim();
-        if key.is_empty() {
-            return Err(format!("请求头名称不能为空: '{line}'"));
-        }
-        map.insert(key.to_string(), val.to_string());
-    }
-    Ok(map)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_http_magnet_and_torrent() {
-        assert_eq!(
-            classify_target("https://example.com/a.zip").unwrap(),
-            DownloadTarget::Uri("https://example.com/a.zip".into())
-        );
-        assert_eq!(
-            classify_target("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862")
-                .unwrap(),
-            DownloadTarget::Uri(
-                "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into()
-            )
-        );
-        assert!(classify_target("ftp://example.com/file.bin").is_err());
-        assert!(classify_target("missing.torrent").is_err());
-
-        let tmp = tempfile::tempdir().unwrap();
-        let tor = tmp.path().join("sample.torrent");
-        std::fs::write(&tor, b"dummy").unwrap();
-        assert_eq!(
-            classify_target(tor.to_str().unwrap()).unwrap(),
-            DownloadTarget::TorrentFile(tor)
-        );
-    }
-
-    #[test]
-    fn parses_input_file_and_headers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let list_path = tmp.path().join("urls.txt");
-        std::fs::write(
-            &list_path,
-            "# comment\n\nhttps://example.com/1.bin\n  https://example.com/2.bin  \n",
-        )
-        .unwrap();
-
-        let targets = resolve_targets(&[], Some(&list_path)).unwrap();
-        assert_eq!(targets.len(), 2);
-
-        let headers = parse_headers(&[
-            "Cookie: a=1; b=2".into(),
-            "Authorization: Bearer xyz".into(),
-        ])
-        .unwrap();
-        assert_eq!(headers.get("Cookie").map(String::as_str), Some("a=1; b=2"));
-        assert!(parse_headers(&["InvalidHeaderNoColon".into()]).is_err());
     }
 }

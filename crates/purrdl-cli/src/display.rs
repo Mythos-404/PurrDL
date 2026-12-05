@@ -59,6 +59,57 @@ impl DirectProgressUI {
         }
     }
 
+    pub fn log_retry(
+        &mut self,
+        id: &TaskId,
+        filename: &str,
+        attempt: u64,
+        max_retries: u64,
+        wait_secs: u64,
+        message: &str,
+    ) {
+        if let Some(state) = self.bars.remove(id) {
+            state.pb.finish_and_clear();
+        }
+        self.started_fallback.remove(id);
+
+        if self.json_mode {
+            println!(
+                "{}",
+                json!({
+                    "event": "retry",
+                    "id": id.as_str(),
+                    "filename": filename,
+                    "attempt": attempt,
+                    "max_retries": max_retries,
+                    "wait_secs": wait_secs,
+                    "error": message,
+                })
+            );
+            return;
+        }
+
+        if self.quiet {
+            return;
+        }
+        if self.interactive {
+            let line = format!(
+                "{} {}  {}",
+                style(" RTRY ").black().on_yellow().bold(),
+                style(filename).bold(),
+                style(format!(
+                    "{wait_secs}s 后重试 ({attempt}/{max_retries}): {message}"
+                ))
+                .dim(),
+            );
+            let _ = self.multi.println(line);
+        } else {
+            eprintln!(
+                "[RTRY] {filename}  {wait_secs}s 后重试 ({attempt}/{max_retries}): {message}"
+            );
+        }
+    }
+
     pub fn register_task(&mut self, id: &TaskId, initial_name: &str) {
         let now = Instant::now();
         self.started_fallback.entry(id.clone()).or_insert(now);

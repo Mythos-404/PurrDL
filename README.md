@@ -156,9 +156,10 @@ PurrDL/
 pdl https://mirrors.tuna.tsinghua.edu.cn/speedtest/100mb.bin
 pdl "magnet:?xt=urn:btih:..." ./ubuntu.torrent -d D:\Downloads
 
-# 手动并发、限速、请求头、同名策略（默认跳过；-f 覆盖，--rename 重命名）与 JSON 脚本模式
-pdl https://example.com/file.iso -o custom.iso -s 16 --limit 5M -H "Cookie: sid=1" -f
-pdl -i urls.txt -j 4 --rename --json
+# 并发调优、限速、请求头/Cookie、代理控制、自动重试与同名策略（默认跳过；-f 覆盖，--rename 重命名）
+pdl https://example.com/file.iso -o custom.iso --max-splits 8 --limit 5M -A wget -b "sid=1" --retries 3 --timeout 20 -f
+pdl https://internal.example/pkg.zip --no-proxy --no-resume
+pdl -i urls.txt -j 4 --rename --json   # urls.txt 支持 aria2 缩进式 dir/out/referer/header 局部选项
 
 # 推送至后台托盘守护进程 & 终端队列管理（自动发现端口与 RPC Secret）
 pdl https://example.com/file.iso -D

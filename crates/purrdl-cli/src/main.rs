@@ -1,11 +1,13 @@
 mod cli;
 mod direct;
 mod display;
+mod input_file;
 mod rpc_client;
 mod status_table;
 
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command, resolve_targets};
+use cli::{Cli, Command};
+use input_file::resolve_targets;
 use rpc_client::RpcClient;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;

@@ -156,9 +156,10 @@ PurrDL/
 pdl https://mirrors.tuna.tsinghua.edu.cn/speedtest/100mb.bin
 pdl "magnet:?xt=urn:btih:..." ./ubuntu.torrent -d D:\Downloads
 
-# Fixed splits, rate limit, headers, conflict policy (default skip; -f overwrite, --rename suffix) & JSON
-pdl https://example.com/file.iso -o custom.iso -s 16 --limit 5M -H "Cookie: sid=1" -f
-pdl -i urls.txt -j 4 --rename --json
+# Concurrency tuning, rate limit, headers/cookies, proxy control, auto-retries & conflict policy (default skip)
+pdl https://example.com/file.iso -o custom.iso --max-splits 8 --limit 5M -A wget -b "sid=1" --retries 3 --timeout 20 -f
+pdl https://internal.example/pkg.zip --no-proxy --no-resume
+pdl -i urls.txt -j 4 --rename --json   # urls.txt supports aria2-style indented dir/out/referer/header options
 
 # Push to running background daemon & manage queue (auto-discovers RPC port & secret)
 pdl https://example.com/file.iso -D
