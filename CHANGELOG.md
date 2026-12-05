@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/Mythos-404/PurrDL/compare/v0.3.0...v0.4.0) - 2026-12-06
+
+### Added
+
+- *(cli)* add `--no-proxy`, `--timeout`, `--retries`, `--retry-wait`, `--max-splits`, `--no-resume`, `-b/--cookie`, curl-style short flags (`-A`/`-e`/`-x`), and aria2-style indented per-URL options (`dir`/`out`/`referer`/`header`/`user-agent`/`splits`) in `-i/--input-file`
+- *(core)* support per-task `no_proxy` bypass and timeout-coupled connect deadline in `build_http_client`
+
 ## [0.3.0](https://github.com/Mythos-404/PurrDL/compare/v0.2.0...v0.3.0) - 2026-12-05
 
 ### Added
