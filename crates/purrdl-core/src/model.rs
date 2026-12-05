@@ -159,6 +159,8 @@ pub struct TaskOptions {
     pub referer: Option<String>,
     pub user_agent: Option<String>,
     pub proxy: Option<String>,
+    /// Explicitly bypasses both configured and system/environment proxies.
+    pub no_proxy: bool,
     /// Bytes/sec (`None` inherits global default, `Some(0)` = unlimited).
     pub max_download_limit: Option<u64>,
     /// `None` inherits `AppConfig::file_conflict_policy`.

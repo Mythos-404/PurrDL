@@ -40,10 +40,11 @@ pub fn build_http_client(
     let mut default_headers = HeaderMap::new();
     default_headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
 
+    let connect_timeout = read_timeout.max(Duration::from_secs(10));
     let mut builder = Client::builder()
         .user_agent(ua)
         .default_headers(default_headers)
-        .connect_timeout(Duration::from_secs(20))
+        .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(15)))
@@ -55,13 +56,17 @@ pub fn build_http_client(
         builder = builder.http1_only();
     }
 
-    let proxy_url = options.proxy.as_deref().or(config.proxy.as_deref());
-    if let Some(proxy_str) = proxy_url
-        && !proxy_str.trim().is_empty()
-    {
-        let proxy = reqwest::Proxy::all(proxy_str)
-            .map_err(|e| CoreError::InvalidUrl(format!("invalid proxy '{proxy_str}': {e}")))?;
-        builder = builder.proxy(proxy);
+    if options.no_proxy {
+        builder = builder.no_proxy();
+    } else {
+        let proxy_url = options.proxy.as_deref().or(config.proxy.as_deref());
+        if let Some(proxy_str) = proxy_url
+            && !proxy_str.trim().is_empty()
+        {
+            let proxy = reqwest::Proxy::all(proxy_str)
+                .map_err(|e| CoreError::InvalidUrl(format!("invalid proxy '{proxy_str}': {e}")))?;
+            builder = builder.proxy(proxy);
+        }
     }
 
     Ok(builder.build()?)
