@@ -6,8 +6,10 @@
 //! (`NIN_BALLOONUSERCLICK`) to open the download folder or wake up the main window.
 
 use crate::tray::TrayCommand;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NotifyClickAction {
@@ -24,7 +26,44 @@ type WakeHook = (
     Arc<dyn Fn() + Send + Sync>,
 );
 
-static LAST_CLICK_ACTION: OnceLock<Mutex<NotifyClickAction>> = OnceLock::new();
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct NotificationActionTracker {
+    active: Option<NotifyClickAction>,
+    pending: VecDeque<NotifyClickAction>,
+}
+
+#[cfg(any(windows, test))]
+impl NotificationActionTracker {
+    fn enqueue(&mut self, action: NotifyClickAction) {
+        self.pending.push_back(action);
+    }
+
+    fn send_failed(&mut self) {
+        self.pending.pop_back();
+    }
+
+    fn shown(&mut self) {
+        if let Some(next) = self.pending.pop_front() {
+            self.active = Some(next);
+        }
+    }
+
+    fn expired(&mut self) {
+        // A late HIDE can race a replacement. Only SHOW may consume the queue.
+        if self.pending.is_empty() {
+            self.active = None;
+        }
+    }
+
+    fn clicked(&mut self) -> Option<NotifyClickAction> {
+        self.active.take()
+    }
+}
+
+#[cfg(windows)]
+static ACTIONS: std::sync::LazyLock<std::sync::Mutex<NotificationActionTracker>> =
+    std::sync::LazyLock::new(Default::default);
 static WAKE_HOOK: OnceLock<WakeHook> = OnceLock::new();
 
 pub fn install_click_handler(
@@ -68,22 +107,21 @@ pub fn format_error_notification(filename: &str, error: &str) -> (String, String
     )
 }
 
+#[cfg(windows)]
 pub fn show_notification(title: &str, body: &str, is_error: bool, click_action: NotifyClickAction) {
-    let lock = LAST_CLICK_ACTION.get_or_init(|| Mutex::new(NotifyClickAction::None));
-    if let Ok(mut guard) = lock.lock() {
-        *guard = click_action;
+    // Shell_NotifyIconW may re-enter our window procedure. Do not hold the lock across it.
+    if let Ok(mut tracker) = ACTIONS.lock() {
+        tracker.enqueue(click_action);
     }
-    let _ = show_tray_notification(title, body, is_error);
+    if !show_tray_notification(title, body, is_error)
+        && let Ok(mut tracker) = ACTIONS.lock()
+    {
+        tracker.send_failed();
+    }
 }
 
 #[cfg(windows)]
-fn dispatch_balloon_click() {
-    let action = LAST_CLICK_ACTION
-        .get()
-        .and_then(|m| m.lock().ok())
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or(NotifyClickAction::None);
-
+fn dispatch_balloon_click(action: NotifyClickAction) {
     match action {
         NotifyClickAction::OpenDownloadDir { path } => open_download_location(&path),
         NotifyClickAction::ShowWindow => {
@@ -97,19 +135,8 @@ fn dispatch_balloon_click() {
 }
 
 #[cfg(windows)]
-fn open_download_location(path: &Path) {
-    if path.is_file() {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
-            .spawn();
-        return;
-    }
-    if path.is_dir() {
-        let _ = open::that(path);
-    } else if let Some(parent) = path.parent() {
-        let _ = open::that(parent);
-    }
+fn open_download_location(path: &std::path::Path) {
+    crate::win32_window::reveal_path_in_explorer(path);
 }
 
 #[cfg(windows)]
@@ -118,6 +145,9 @@ fn ensure_tray_subclass_installed() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const WM_USER_TRAYICON: u32 = 6002;
+    const NIN_BALLOONSHOW: u32 = 0x0402;
+    const NIN_BALLOONHIDE: u32 = 0x0403;
+    const NIN_BALLOONTIMEOUT: u32 = 0x0404;
     const NIN_BALLOONUSERCLICK: u32 = 0x0405;
     const PURRDL_NOTIFY_SUBCLASS_ID: usize = 0x5055_5252;
 
@@ -149,9 +179,25 @@ fn ensure_tray_subclass_installed() {
         _u_id_subclass: usize,
         _dw_ref_data: usize,
     ) -> isize {
-        if u_msg == WM_USER_TRAYICON && (l_param as u32 & 0xFFFF) == NIN_BALLOONUSERCLICK {
-            dispatch_balloon_click();
-            return 0;
+        if u_msg == WM_USER_TRAYICON {
+            let event = l_param as u32 & 0xFFFF;
+            if (NIN_BALLOONSHOW..=NIN_BALLOONUSERCLICK).contains(&event)
+                && let Ok(mut tracker) = ACTIONS.lock()
+            {
+                match event {
+                    NIN_BALLOONSHOW => tracker.shown(),
+                    NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => tracker.expired(),
+                    NIN_BALLOONUSERCLICK => {
+                        let action = tracker.clicked();
+                        drop(tracker);
+                        if let Some(action) = action {
+                            dispatch_balloon_click(action);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                return 0;
+            }
         }
         unsafe { DefSubclassProc(hwnd, u_msg, w_param, l_param) }
     }
@@ -401,6 +447,58 @@ fn write_wide_truncated(text: &str, buf: &mut [u16]) {
 }
 
 #[cfg(not(windows))]
-fn show_tray_notification(_title: &str, _body: &str, _is_error: bool) -> bool {
-    false
+pub fn show_notification(_: &str, _: &str, _: bool, _: NotifyClickAction) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn download(name: &str) -> NotifyClickAction {
+        NotifyClickAction::OpenDownloadDir { path: name.into() }
+    }
+
+    #[test]
+    fn clicks_follow_visible_balloons_not_the_latest_enqueue() {
+        let mut queue = NotificationActionTracker::default();
+        queue.enqueue(download("a"));
+        queue.shown();
+        queue.enqueue(download("b"));
+        queue.enqueue(NotifyClickAction::ShowWindow);
+        assert_eq!(queue.clicked(), Some(download("a")));
+        assert_eq!(queue.clicked(), None);
+        queue.expired();
+        queue.shown();
+        assert_eq!(queue.clicked(), Some(download("b")));
+        queue.shown();
+        assert_eq!(queue.clicked(), Some(NotifyClickAction::ShowWindow));
+    }
+
+    #[test]
+    fn replacement_waits_for_show_and_empty_queue_expires() {
+        let mut queue = NotificationActionTracker::default();
+        queue.enqueue(download("first"));
+        queue.shown();
+        queue.enqueue(download("next"));
+        queue.expired();
+        assert_eq!(queue.active, Some(download("first")));
+        queue.shown();
+        queue.shown();
+        assert_eq!(queue.active, Some(download("next")));
+        queue.expired();
+        assert_eq!(queue.clicked(), None);
+    }
+
+    #[test]
+    fn failed_sends_and_noop_balloons_do_not_shift_other_clicks() {
+        let mut queue = NotificationActionTracker::default();
+        queue.enqueue(NotifyClickAction::None);
+        queue.enqueue(download("failed"));
+        queue.send_failed();
+        queue.enqueue(download("visible"));
+        assert_eq!(queue.clicked(), None);
+        queue.shown();
+        assert_eq!(queue.clicked(), Some(NotifyClickAction::None));
+        queue.shown();
+        assert_eq!(queue.clicked(), Some(download("visible")));
+    }
 }

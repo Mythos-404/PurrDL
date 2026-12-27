@@ -2,7 +2,9 @@ use super::{
     ClientRole, ENV_IPC_PORT, ENV_IPC_TOKEN, HandshakeReply, HandshakeRequest, IpcPush, IpcReply,
     IpcRequest,
 };
-use purrdl_core::{AppConfig, EngineSnapshot, HostProfile, TaskId, TaskOptions};
+use purrdl_core::{
+    AppConfig, EngineSnapshot, HostProfile, PostCompleteAction, TaskId, TaskOptions,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -155,15 +157,7 @@ impl IpcClient {
                 snapshot,
                 rpc_status,
             }) => (*snapshot, rpc_status),
-            _ => (
-                EngineSnapshot {
-                    tasks: Vec::new(),
-                    stats: Default::default(),
-                    config: AppConfig::default(),
-                    learned_hosts: 0,
-                },
-                "RPC 未连接".to_string(),
-            ),
+            _ => (EngineSnapshot::default(), "RPC 未连接".to_string()),
         }
     }
 
@@ -200,31 +194,91 @@ impl IpcClient {
     pub fn snapshot(&self) -> EngineSnapshot {
         match self.send(IpcRequest::GetSnapshot) {
             Ok(IpcReply::Snapshot(s)) => *s,
-            _ => EngineSnapshot {
-                tasks: Vec::new(),
-                stats: Default::default(),
-                config: AppConfig::default(),
-                learned_hosts: 0,
-            },
+            _ => EngineSnapshot::default(),
         }
     }
 
     pub fn get_config(&self) -> AppConfig {
-        match self.send(IpcRequest::GetConfig) {
-            Ok(IpcReply::Config(c)) => *c,
-            _ => AppConfig::default(),
+        self.try_get_config().unwrap_or_default()
+    }
+
+    pub fn try_get_config(&self) -> Result<AppConfig, String> {
+        match self.send(IpcRequest::GetConfig)? {
+            IpcReply::Config(c) => Ok(*c),
+            IpcReply::Error(e) => Err(e),
+            _ => Err("unexpected IPC reply".into()),
         }
     }
 
-    pub fn update_config(&self, config: AppConfig, restart_rpc: bool) -> Result<(), String> {
-        match self.send(IpcRequest::UpdateConfig {
-            config: Box::new(config),
-            restart_rpc,
-        })? {
+    fn command(&self, request: IpcRequest) -> Result<(), String> {
+        match self.send(request)? {
             IpcReply::Ok => Ok(()),
             IpcReply::Error(e) => Err(e),
             _ => Err("unexpected IPC reply".into()),
         }
+    }
+
+    pub fn wakeup(&self, targets: Vec<String>, open_new_dialog: bool) -> Result<(), String> {
+        self.command(IpcRequest::Wakeup {
+            targets,
+            open_new_dialog,
+        })
+    }
+
+    pub fn refresh_task_url(&self, id: &TaskId, new_urls: Vec<String>) -> Result<(), String> {
+        self.command(IpcRequest::RefreshTaskUrl {
+            id: id.clone(),
+            new_urls,
+        })
+    }
+
+    pub fn change_uris(
+        &self,
+        id: &TaskId,
+        del_uris: Vec<String>,
+        add_uris: Vec<String>,
+    ) -> Result<(), String> {
+        self.command(IpcRequest::ChangeUris {
+            id: id.clone(),
+            del_uris,
+            add_uris,
+        })
+    }
+
+    pub fn update_task_options(
+        &self,
+        id: &TaskId,
+        max_download_limit: Option<u64>,
+        splits: Option<usize>,
+    ) -> Result<(), String> {
+        self.command(IpcRequest::UpdateTaskOptions {
+            id: id.clone(),
+            max_download_limit,
+            splits,
+        })
+    }
+
+    pub fn change_position(&self, id: &TaskId, pos: isize, how: &str) -> Result<usize, String> {
+        match self.send(IpcRequest::ChangePosition {
+            id: id.clone(),
+            pos,
+            how: how.into(),
+        })? {
+            IpcReply::Count(n) => Ok(n),
+            IpcReply::Error(e) => Err(e),
+            _ => Err("unexpected IPC reply".into()),
+        }
+    }
+
+    pub fn set_post_complete_action(&self, action: PostCompleteAction) -> Result<(), String> {
+        self.command(IpcRequest::SetPostCompleteAction { action })
+    }
+
+    pub fn update_config(&self, config: AppConfig, restart_rpc: bool) -> Result<(), String> {
+        self.command(IpcRequest::UpdateConfig {
+            config: Box::new(config),
+            restart_rpc,
+        })
     }
 
     pub fn add_uri(&self, urls: Vec<String>, options: TaskOptions) -> Result<TaskId, String> {
@@ -256,46 +310,26 @@ impl IpcClient {
     }
 
     pub fn pause(&self, id: &TaskId) -> Result<(), String> {
-        match self.send(IpcRequest::Pause { id: id.clone() })? {
-            IpcReply::Ok => Ok(()),
-            IpcReply::Error(e) => Err(e),
-            _ => Err("unexpected IPC reply".into()),
-        }
+        self.command(IpcRequest::Pause { id: id.clone() })
     }
 
     pub fn unpause(&self, id: &TaskId) -> Result<(), String> {
-        match self.send(IpcRequest::Unpause { id: id.clone() })? {
-            IpcReply::Ok => Ok(()),
-            IpcReply::Error(e) => Err(e),
-            _ => Err("unexpected IPC reply".into()),
-        }
+        self.command(IpcRequest::Unpause { id: id.clone() })
     }
 
     pub fn remove(&self, id: &TaskId, delete_files: bool) -> Result<(), String> {
-        match self.send(IpcRequest::Remove {
+        self.command(IpcRequest::Remove {
             id: id.clone(),
             delete_files,
-        })? {
-            IpcReply::Ok => Ok(()),
-            IpcReply::Error(e) => Err(e),
-            _ => Err("unexpected IPC reply".into()),
-        }
+        })
     }
 
     pub fn pause_all(&self) -> Result<(), String> {
-        match self.send(IpcRequest::PauseAll)? {
-            IpcReply::Ok => Ok(()),
-            IpcReply::Error(e) => Err(e),
-            _ => Err("unexpected IPC reply".into()),
-        }
+        self.command(IpcRequest::PauseAll)
     }
 
     pub fn unpause_all(&self) -> Result<(), String> {
-        match self.send(IpcRequest::UnpauseAll)? {
-            IpcReply::Ok => Ok(()),
-            IpcReply::Error(e) => Err(e),
-            _ => Err("unexpected IPC reply".into()),
-        }
+        self.command(IpcRequest::UnpauseAll)
     }
 
     pub fn purge_stopped(&self) -> Result<usize, String> {
@@ -322,10 +356,6 @@ impl IpcClient {
     }
 
     pub fn shutdown_daemon(&self) -> Result<(), String> {
-        match self.send(IpcRequest::ShutdownDaemon)? {
-            IpcReply::Ok => Ok(()),
-            IpcReply::Error(e) => Err(e),
-            _ => Err("unexpected IPC reply".into()),
-        }
+        self.command(IpcRequest::ShutdownDaemon)
     }
 }

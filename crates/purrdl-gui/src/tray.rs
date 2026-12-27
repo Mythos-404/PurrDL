@@ -1,14 +1,32 @@
+use crate::format::format_speed;
 use crate::notify::NotifyClickAction;
 use std::sync::Arc;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+#[path = "icon.rs"]
+mod icon;
+
+pub use purrdl_core::PostCompleteAction as TrayPostAction;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
     NewDownload,
+    OpenTargets(Vec<String>),
+    OpenDownloadDir,
     PauseAll,
     ResumeAll,
+    SetSpeedLimit(u64),
+    SetPostAction(TrayPostAction),
+    Sleep,
+    Shutdown,
+    CancelShutdown,
+    UpdateTooltip {
+        active_count: usize,
+        down_bps: u64,
+        up_bps: u64,
+    },
     Notify {
         title: String,
         body: String,
@@ -22,51 +40,59 @@ pub fn init_tray_icon(
     tx: async_channel::Sender<TrayCommand>,
     wake_loop: Arc<dyn Fn() + Send + Sync>,
 ) -> Option<TrayIcon> {
+    let mut commands = Vec::new();
+    let mut item = |label: &str, command| {
+        let item = MenuItem::new(label, true, None);
+        commands.push((item.id().clone(), command));
+        item
+    };
+
+    let speed = Submenu::new("全局限速", true);
+    for (label, mb) in [
+        ("不限速", 0),
+        ("1 MB/s", 1),
+        ("5 MB/s", 5),
+        ("10 MB/s", 10),
+        ("20 MB/s", 20),
+    ] {
+        let _ = speed.append(&item(label, TrayCommand::SetSpeedLimit(mb * 1024 * 1024)));
+    }
+    let after = Submenu::new("全部完成后", true);
+    for (label, action) in [
+        ("无操作", TrayPostAction::None),
+        ("退出 PurrDL", TrayPostAction::Quit),
+        ("系统睡眠", TrayPostAction::Sleep),
+        ("自动关机", TrayPostAction::Shutdown),
+    ] {
+        let _ = after.append(&item(label, TrayCommand::SetPostAction(action)));
+    }
+    #[cfg(windows)]
+    let _ = after.append(&item("取消关机倒计时", TrayCommand::CancelShutdown));
     let menu = Menu::new();
-    let show_item = MenuItem::new("显示 PurrDL 主窗口", true, None);
-    let new_item = MenuItem::new("新建下载任务", true, None);
-    let pause_item = MenuItem::new("全部暂停", true, None);
-    let resume_item = MenuItem::new("全部继续", true, None);
-    let quit_item = MenuItem::new("退出 PurrDL", true, None);
-
-    let _ = menu.append(&show_item);
-    let _ = menu.append(&new_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&pause_item);
-    let _ = menu.append(&resume_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&quit_item);
-
-    let show_id = show_item.id().clone();
-    let new_id = new_item.id().clone();
-    let pause_id = pause_item.id().clone();
-    let resume_id = resume_item.id().clone();
-    let quit_id = quit_item.id().clone();
+    if let Err(err) = menu.append_items(&[
+        &item("显示 PurrDL 主窗口", TrayCommand::ShowWindow),
+        &item("新建下载任务", TrayCommand::NewDownload),
+        &item("打开默认下载目录", TrayCommand::OpenDownloadDir),
+        &PredefinedMenuItem::separator(),
+        &item("全部暂停", TrayCommand::PauseAll),
+        &item("全部继续", TrayCommand::ResumeAll),
+        &speed,
+        &after,
+        &PredefinedMenuItem::separator(),
+        &item("退出 PurrDL", TrayCommand::Quit),
+    ]) {
+        tracing::error!("failed to populate tray menu: {err}");
+    }
 
     let menu_tx = tx.clone();
     let menu_wake = Arc::clone(&wake_loop);
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        let cmd = if event.id == show_id {
-            Some(TrayCommand::ShowWindow)
-        } else if event.id == new_id {
-            Some(TrayCommand::NewDownload)
-        } else if event.id == pause_id {
-            Some(TrayCommand::PauseAll)
-        } else if event.id == resume_id {
-            Some(TrayCommand::ResumeAll)
-        } else if event.id == quit_id {
-            Some(TrayCommand::Quit)
-        } else {
-            None
-        };
-        if let Some(cmd) = cmd {
-            let _ = menu_tx.try_send(cmd);
+        if let Some((_, cmd)) = commands.iter().find(|(id, _)| *id == event.id) {
+            let _ = menu_tx.try_send(cmd.clone());
             menu_wake();
         }
     })));
 
-    let click_tx = tx;
-    let click_wake = wake_loop;
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
         TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -77,15 +103,17 @@ pub fn init_tray_icon(
             button: MouseButton::Left,
             ..
         } => {
-            let _ = click_tx.try_send(TrayCommand::ShowWindow);
-            click_wake();
+            let _ = tx.try_send(TrayCommand::ShowWindow);
+            wake_loop();
         }
         _ => {}
     }));
 
-    let icon = build_purrdl_rgba_icon();
+    let (rgba, w, h) = purrdl_icon_rgba();
+    let icon = Icon::from_rgba(rgba, w, h).expect("valid 32x32 RGBA icon");
     match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("PurrDL — 多线程后台下载器")
         .with_icon(icon)
         .build()
@@ -98,87 +126,85 @@ pub fn init_tray_icon(
     }
 }
 
+pub fn update_tray_tooltip(
+    tray: Option<&TrayIcon>,
+    active_count: usize,
+    down_bps: u64,
+    up_bps: u64,
+) {
+    if let Some(tray) = tray {
+        let text = format!(
+            "PurrDL — {active_count} 个活跃任务\n↓ {}  ↑ {}",
+            format_speed(down_bps),
+            format_speed(up_bps)
+        );
+        if let Err(err) = tray.set_tooltip(Some(text)) {
+            tracing::debug!("failed to update tray tooltip: {err}");
+        }
+    }
+}
+
+pub fn purrdl_icon_rgba_sized(size: u32) -> (Vec<u8>, u32, u32) {
+    icon::render(size)
+}
+
 pub fn purrdl_icon_rgba() -> (Vec<u8>, u32, u32) {
-    const W: usize = 32;
-    const H: usize = 32;
-    let mut rgba = vec![0u8; W * H * 4];
+    purrdl_icon_rgba_sized(32)
+}
 
-    for y in 0..H {
-        for x in 0..W {
-            let idx = (y * W + x) * 4;
-            let xf = x as f32 + 0.5;
-            let yf = y as f32 + 0.5;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            let in_body = in_rounded_rect(xf, yf, 2.0, 7.0, 28.0, 23.0, 7.0);
-            let in_left_ear = point_in_triangle(xf, yf, (4.0, 12.0), (6.5, 2.0), (13.5, 9.0));
-            let in_right_ear = point_in_triangle(xf, yf, (28.0, 12.0), (25.5, 2.0), (18.5, 9.0));
-
-            if in_body || in_left_ear || in_right_ear {
-                let t = (yf / H as f32).clamp(0.0, 1.0);
-                let mut r = (99.0 + (124.0 - 99.0) * t) as u8;
-                let mut g = (102.0 + (58.0 - 102.0) * t) as u8;
-                let mut b = (241.0 + (237.0 - 241.0) * t) as u8;
-                let a = 255u8;
-
-                let in_stem = (14.2..=17.8).contains(&xf) && (11.5..=20.0).contains(&yf);
-                let in_head = point_in_triangle(xf, yf, (10.5, 18.5), (21.5, 18.5), (16.0, 25.0));
-                let in_base = (10.5..=21.5).contains(&xf) && (26.0..=27.6).contains(&yf);
-
-                if in_stem || in_head || in_base {
-                    r = 255;
-                    g = 255;
-                    b = 255;
-                }
-
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = a;
-            }
+    #[test]
+    fn icon_has_transparent_edges_coverage_and_white_arrow() {
+        assert_eq!(purrdl_icon_rgba(), purrdl_icon_rgba_sized(32));
+        for size in [16, 27, 32, 48, 64, 128, 256] {
+            let (rgba, w, h) = purrdl_icon_rgba_sized(size);
+            assert_eq!((w, h), (size, size));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            assert_eq!(&rgba[..4], &[0; 4]);
+            let center = ((h / 2 * w + w / 2) * 4) as usize;
+            assert_eq!(&rgba[center..center + 4], &[255; 4]);
+            assert!(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| (1..255).contains(&p[3]) && p[2] > 220)
+            );
         }
     }
 
-    (rgba, W as u32, H as u32)
-}
-
-fn build_purrdl_rgba_icon() -> Icon {
-    let (rgba, w, h) = purrdl_icon_rgba();
-    Icon::from_rgba(rgba, w, h).expect("valid 32x32 RGBA icon")
-}
-
-fn in_rounded_rect(x: f32, y: f32, left: f32, top: f32, w: f32, h: f32, r: f32) -> bool {
-    let right = left + w;
-    let bottom = top + h;
-    if x < left || x > right || y < top || y > bottom {
-        return false;
+    #[test]
+    fn resource_frames_match_runtime_pixels_and_masks() {
+        let ico = include_bytes!(concat!(env!("OUT_DIR"), "/purrdl.ico"));
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 4, 0]);
+        let le = |at| u32::from_le_bytes(ico[at..at + 4].try_into().unwrap()) as usize;
+        let mut offset = 6 + 4 * 16;
+        for (i, n) in [16usize, 32, 48, 256].into_iter().enumerate() {
+            let entry = 6 + 16 * i;
+            assert_eq!(
+                &ico[entry..entry + 8],
+                &[n as u8, n as u8, 0, 0, 1, 0, 32, 0]
+            );
+            assert_eq!(le(entry + 12), offset);
+            assert_eq!((le(offset), le(offset + 4), le(offset + 8)), (40, n, 2 * n));
+            let stride = n.div_ceil(32) * 4;
+            assert_eq!(le(entry + 8), 40 + n * (4 * n + stride));
+            let pixels = offset + 40;
+            let mask = pixels + n * n * 4;
+            let (rgba, _, _) = purrdl_icon_rgba_sized(n as u32);
+            for (index, &[r, g, b, a]) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (index % n, n - 1 - index / n);
+                let pixel = pixels + (y * n + x) * 4;
+                assert_eq!(&ico[pixel..pixel + 4], &[b, g, r, a]);
+                assert_eq!(
+                    ico[mask + y * stride + x / 8] & (0x80 >> (x % 8)) != 0,
+                    a == 0
+                );
+            }
+            offset += le(entry + 8);
+        }
+        assert_eq!(offset, ico.len());
     }
-    let cx = if x < left + r {
-        left + r
-    } else if x > right - r {
-        right - r
-    } else {
-        x
-    };
-    let cy = if y < top + r {
-        top + r
-    } else if y > bottom - r {
-        bottom - r
-    } else {
-        y
-    };
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= r * r
-}
-
-fn point_in_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
-    let sign = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
-        (p1.0 - p3.0) * (p2.1 - p3.1) - (p2.0 - p3.0) * (p1.1 - p3.1)
-    };
-    let d1 = sign((px, py), a, b);
-    let d2 = sign((px, py), b, c);
-    let d3 = sign((px, py), c, a);
-    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_neg && has_pos)
 }

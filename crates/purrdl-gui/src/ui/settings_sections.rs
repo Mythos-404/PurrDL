@@ -1,21 +1,58 @@
+use super::fields::{directory_input, field as setting_field, section_card};
 use super::settings_view::SettingsView;
 use crate::app_state::AppServices;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use purrdl_core::{FileConflictPolicy, HostProfile, ThemePreference};
+use purrdl_core::{DEFAULT_PUBLIC_TRACKERS, FileConflictPolicy, HostProfile, ThemePreference};
 
 impl SettingsView {
     pub(super) fn render_general_section(&self, cx: &mut Context<Self>) -> Div {
         let muted_fg = cx.theme().muted_foreground;
-        section_card("常规、自启动与系统通知", cx)
+        let theme_buttons = [
+            (ThemePreference::System, "跟随系统"),
+            (ThemePreference::Dark, "深色模式"),
+            (ThemePreference::Light, "浅色模式"),
+        ]
+        .into_iter()
+        .map(|(pref, label)| {
+            Button::new(("theme", pref as usize))
+                .small()
+                .ghost()
+                .label(label)
+                .when(self.theme == pref, |b| b.primary())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.theme = pref;
+                    AppServices::apply_theme(pref, Some(window), cx);
+                    cx.notify();
+                }))
+        });
+        let card = section_card("常规、自启动与系统通知", cx)
+            .child(setting_field(
+                "外观主题",
+                div().h_flex().gap_1().children(theme_buttons),
+                cx,
+            ))
             .child(setting_field(
                 "默认下载目录",
-                Input::new(&self.download_dir),
+                directory_input(&self.download_dir),
+                cx,
+            ))
+            .child(toggle_row(
+                "按文件扩展名自动分类归档",
+                Some(
+                    "默认目录按类型分到 Archives / Programs / Videos / Music / Documents 子文件夹",
+                ),
+                Switch::new("auto-categorize")
+                    .checked(self.auto_categorize)
+                    .on_change(cx.listener(|this, value, _, cx| {
+                        this.auto_categorize = *value;
+                        cx.notify();
+                    })),
                 cx,
             ))
             .child(
@@ -29,6 +66,8 @@ impl SettingsView {
                         div()
                             .v_flex()
                             .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
                             .child(div().text_sm().child("同名文件处理策略"))
                             .child(
                                 div()
@@ -40,6 +79,7 @@ impl SettingsView {
                     .child(
                         div()
                             .h_flex()
+                            .flex_shrink_0()
                             .gap_1()
                             .child(conflict_policy_btn(
                                 "conflict-rename",
@@ -122,25 +162,48 @@ impl SettingsView {
                 cx,
             ))
             .child(toggle_row(
-                "深色外观模式",
-                None,
-                Switch::new("dark-mode-switch")
-                    .checked(self.dark_theme)
-                    .on_change(cx.listener(|this, checked, window, cx| {
-                        this.dark_theme = *checked;
-                        AppServices::apply_theme(
-                            if *checked {
-                                ThemePreference::Dark
-                            } else {
-                                ThemePreference::Light
-                            },
-                            Some(window),
-                            cx,
-                        );
+                "启动时默认最小化到托盘",
+                Some("直接打开种子、磁力链接或下载地址时仍显示新建任务窗口"),
+                Switch::new("start-minimized")
+                    .checked(self.start_minimized)
+                    .on_change(cx.listener(|this, value, _, cx| {
+                        this.start_minimized = *value;
+                        cx.notify();
+                    })),
+                cx,
+            ));
+        #[cfg(windows)]
+        let card = card
+            .child(toggle_row(
+                "关联本地 .torrent 种子文件",
+                Some("双击种子文件时使用 PurrDL 预览内容"),
+                Switch::new("assoc-torrent")
+                    .checked(self.assoc_torrent)
+                    .on_change(cx.listener(|this, value, _, cx| {
+                        this.assoc_torrent = *value;
                         cx.notify();
                     })),
                 cx,
             ))
+            .child(toggle_row(
+                "关联 magnet: 磁力链接协议",
+                Some("使用 PurrDL 打开浏览器中的磁力链接"),
+                Switch::new("assoc-magnet")
+                    .checked(self.assoc_magnet)
+                    .on_change(cx.listener(|this, value, _, cx| {
+                        this.assoc_magnet = *value;
+                        cx.notify();
+                    })),
+                cx,
+            ));
+        #[cfg(not(windows))]
+        let card = card.child(
+            div()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(".torrent / magnet: 关联仅适用于 Windows"),
+        );
+        card
     }
 
     pub(super) fn render_engine_section(&self, cx: &mut Context<Self>) -> Div {
@@ -165,37 +228,21 @@ impl SettingsView {
                 div()
                     .h_flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(setting_field("最大同时下载任务数 (1-32)", Input::new(&self.max_concurrent), cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(setting_field("启发式自动上限 (2-32 线程)", Input::new(&self.heuristic_max_splits), cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(setting_field("手动模式默认线程数 (1-32)", Input::new(&self.default_splits), cx)),
-                    ),
+                    .child(setting_field("最大同时下载任务数 (1-32)", Input::new(&self.max_concurrent), cx).flex_1())
+                    .child(setting_field("启发式自动上限 (2-32 线程)", Input::new(&self.heuristic_max_splits), cx).flex_1())
+                    .child(setting_field("手动模式默认线程数 (1-32)", Input::new(&self.default_splits), cx).flex_1()),
             )
             .child(
                 div()
                     .h_flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(setting_field("全局限速 (KB/s，0 不限速)", Input::new(&self.speed_limit_kbps), cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(setting_field("默认 User-Agent", Input::new(&self.user_agent), cx)),
-                    ),
+                    .child(setting_field("全局限速 (KB/s，0 不限速)", Input::new(&self.speed_limit_kbps), cx).flex_1())
+                    .child(setting_field("单任务默认限速 (KB/s，0 不限速)", Input::new(&self.task_limit_kbps), cx).flex_1()),
             )
+            .child(div().h_flex().gap_3()
+                .child(setting_field("失败自动重试次数 (0-20)", Input::new(&self.max_retries), cx).flex_1())
+                .child(setting_field("重试等待秒数 (0-60)", Input::new(&self.retry_wait_secs), cx).flex_1()))
+            .child(setting_field("默认 User-Agent", Input::new(&self.user_agent), cx))
             .child(setting_field("全局代理 (留空自动跟随系统代理)", Input::new(&self.proxy), cx))
             .child(
                 div()
@@ -245,6 +292,42 @@ impl SettingsView {
             )
     }
 
+    pub(super) fn render_schedule_section(&self, cx: &mut Context<Self>) -> Div {
+        section_card("计划时段限速", cx)
+            .child(toggle_row(
+                "启用计划时段自动限速",
+                Some("按本地时间覆盖全局限速，支持跨午夜；起止相同表示全天，0 表示不限速。"),
+                Switch::new("schedule-enabled")
+                    .checked(self.schedule_limit_enabled)
+                    .on_change(cx.listener(|this, value, _, cx| {
+                        this.schedule_limit_enabled = *value;
+                        cx.notify();
+                    })),
+                cx,
+            ))
+            .child(
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .child(
+                        setting_field("开始时间 (HH:MM)", Input::new(&self.schedule_start), cx)
+                            .flex_1(),
+                    )
+                    .child(
+                        setting_field("结束时间 (HH:MM)", Input::new(&self.schedule_end), cx)
+                            .flex_1(),
+                    )
+                    .child(
+                        setting_field(
+                            "时段内全局限速 (KB/s)",
+                            Input::new(&self.schedule_limit_kbps),
+                            cx,
+                        )
+                        .flex_1(),
+                    ),
+            )
+    }
+
     pub(super) fn render_bt_section(&self, cx: &mut Context<Self>) -> Div {
         section_card("BitTorrent / 磁力引擎（按需惰性加载）", cx)
             .child(toggle_row(
@@ -284,17 +367,21 @@ impl SettingsView {
                 div()
                     .h_flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(setting_field("BT 监听端口 (0 为自动分配)", Input::new(&self.bt_listen_port), cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(setting_field("BT 上传限速 (KB/s，0 不限速)", Input::new(&self.bt_upload_limit_kbps), cx)),
-                    ),
+                    .child(setting_field("BT 监听端口 (0 为自动分配)", Input::new(&self.bt_listen_port), cx).flex_1())
+                    .child(setting_field("BT 上传限速 (KB/s，0 不限速)", Input::new(&self.bt_upload_limit_kbps), cx).flex_1()),
             )
+            .child(setting_field("BitTorrent 公共 Tracker 注入（每行一个 URL）", Textarea::new(&self.bt_trackers), cx))
+            .child(div().h_flex().justify_end().child(Button::new("fill-trackers").small().ghost().label("填入精选公共 Tracker")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.bt_trackers.update(cx, |state, cx| {
+                        let value = state.value();
+                        let mut urls: Vec<_> = value.lines().map(str::trim).filter(|url| !url.is_empty()).collect();
+                        for &url in DEFAULT_PUBLIC_TRACKERS {
+                            if !urls.contains(&url) { urls.push(url); }
+                        }
+                        state.set_value(urls.join("\n"), window, cx);
+                    });
+                }))))
     }
 
     pub(super) fn render_rpc_section(&self, cx: &mut Context<Self>) -> Div {
@@ -391,26 +478,6 @@ fn format_host_summary(profiles: &[HostProfile]) -> String {
     format!("已学习 {count} 个站点：{}{} ", preview.join(" · "), suffix)
 }
 
-fn section_card(title: &'static str, cx: &App) -> Div {
-    let theme = cx.theme();
-    div()
-        .v_flex()
-        .w_full()
-        .gap_3()
-        .p_4()
-        .rounded(px(10.0))
-        .bg(theme.secondary.opacity(0.4))
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .text_color(theme.foreground)
-                .child(title),
-        )
-}
-
 fn toggle_row(
     title: &'static str,
     subtitle: Option<&'static str>,
@@ -428,26 +495,14 @@ fn toggle_row(
             div()
                 .v_flex()
                 .flex_1()
+                .min_w_0()
+                .whitespace_normal()
                 .child(div().text_sm().child(title))
                 .when_some(subtitle, |el, desc| {
-                    el.child(div().text_xs().text_color(muted_fg).child(desc))
+                    el.child(div().w_full().text_xs().text_color(muted_fg).child(desc))
                 }),
         )
-        .child(switch)
-}
-
-fn setting_field(label: &'static str, control: impl IntoElement, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(label),
-        )
-        .child(control)
+        .child(div().flex_shrink_0().child(switch))
 }
 
 fn conflict_policy_btn(

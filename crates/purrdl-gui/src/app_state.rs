@@ -1,19 +1,24 @@
 use crate::ipc::IpcClient;
 use crate::ui::PurrAppView;
+use crate::ui::new_task_dialog::open_new_task_dialog_with_targets;
 #[cfg(windows)]
 use crate::win32_window::{bring_purrdl_window_to_front, hide_purrdl_window};
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Task, WindowBounds, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Task, WindowBounds, point, px, size,
 };
 use purrdl_core::{CloseAction, EngineSnapshot, ThemePreference};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 const DEFAULT_UI_HIDE_GRACE_SECS: u64 = 30;
+#[cfg(windows)]
 const ENV_UI_GRACE_SECS: &str = "PURRDL_UI_GRACE_SECS";
 
+#[cfg(windows)]
 fn ui_hide_grace_period() -> Duration {
     let secs = std::env::var(ENV_UI_GRACE_SECS)
         .ok()
@@ -37,8 +42,18 @@ impl Global for AppServices {}
 impl AppServices {
     pub fn apply_theme(pref: ThemePreference, window: Option<&mut gpui_kit::Window>, cx: &mut App) {
         let mode = match pref {
-            ThemePreference::Dark | ThemePreference::System => ThemeMode::Dark,
+            ThemePreference::Dark => ThemeMode::Dark,
             ThemePreference::Light => ThemeMode::Light,
+            #[cfg(windows)]
+            ThemePreference::System => {
+                if crate::win32_window::detect_system_dark_mode() {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            }
+            #[cfg(not(windows))]
+            ThemePreference::System => return Theme::sync_system_appearance(window, cx),
         };
         Theme::change(mode, window, cx);
     }
@@ -69,6 +84,26 @@ impl AppServices {
         }
     }
 
+    pub fn window(&self) -> Option<(AnyWindowHandle, Entity<PurrAppView>)> {
+        self.main_window.lock().ok()?.clone()
+    }
+
+    #[cfg(windows)]
+    pub fn save_window_bounds(&self) {
+        let Some(bounds) = crate::win32_window::get_purrdl_window_placement() else {
+            return;
+        };
+        let Ok(mut cfg) = self.ipc.try_get_config() else {
+            return;
+        };
+        if cfg.window_bounds.as_ref() != Some(&bounds) {
+            cfg.window_bounds = Some(bounds);
+            if let Err(err) = self.ipc.update_config(cfg, false) {
+                tracing::warn!("failed to persist window placement: {err}");
+            }
+        }
+    }
+
     pub fn is_window_hidden(&self) -> bool {
         self.is_hidden.load(Ordering::Relaxed)
     }
@@ -81,24 +116,30 @@ impl AppServices {
     }
 }
 
-pub fn open_or_focus_main_window(cx: &mut App, open_new_dialog: bool) {
+pub fn open_or_focus_main_window_with_targets(
+    cx: &mut App,
+    open_new_dialog: bool,
+    targets: Vec<String>,
+) {
+    let open_new_dialog = open_new_dialog || !targets.is_empty();
     let existing = {
         let services = cx.global::<AppServices>();
         services.cancel_grace_exit();
-        services.main_window.lock().ok().and_then(|g| g.clone())
+        services.window()
     };
 
     if let Some((handle, view)) = existing {
         let activated = handle.update(cx, |_, window, cx| {
             #[cfg(windows)]
-            bring_purrdl_window_to_front();
+            {
+                bring_purrdl_window_to_front();
+                view.read(cx).sync_taskbar();
+            }
             window.activate_window();
-            view.update(cx, |v, cx| {
-                if open_new_dialog {
-                    v.open_new_task_dialog(window, cx);
-                }
-                cx.notify();
-            });
+            if open_new_dialog {
+                open_new_task_dialog_with_targets(targets.clone(), window, cx);
+            }
+            view.update(cx, |_, cx| cx.notify());
         });
         if activated.is_ok() {
             cx.activate(true);
@@ -110,7 +151,25 @@ pub fn open_or_focus_main_window(cx: &mut App, open_new_dialog: bool) {
         }
     }
 
-    let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
+    let initial_snapshot = cx
+        .global::<AppServices>()
+        .initial_snapshot
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_else(|| cx.global::<AppServices>().ipc.snapshot());
+    let theme_pref = initial_snapshot.config.theme;
+    let placement = initial_snapshot.config.window_bounds.clone();
+    let saved = placement.as_ref();
+    #[cfg(windows)]
+    let saved = saved.filter(|p| crate::win32_window::placement_on_screen(p));
+    let bounds = match saved {
+        Some(p) => Bounds::new(
+            point(px(p.x as f32), px(p.y as f32)),
+            size(px(p.width.max(820) as f32), px(p.height.max(540) as f32)),
+        ),
+        None => Bounds::centered(None, size(px(1080.0), px(700.0)), cx),
+    };
     let mut options = TitleBar::window_options();
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     options.window_min_size = Some(size(px(820.0), px(540.0)));
@@ -120,19 +179,12 @@ pub fn open_or_focus_main_window(cx: &mut App, open_new_dialog: bool) {
         tb.title = Some("PurrDL".into());
     }
 
-    let initial_snapshot = cx
-        .global::<AppServices>()
-        .initial_snapshot
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take())
-        .unwrap_or_else(|| cx.global::<AppServices>().ipc.snapshot());
-    let theme_pref = initial_snapshot.config.theme;
-
     match gpui_kit::open_window(options, cx, |window, cx| {
         AppServices::apply_theme(theme_pref, Some(window), cx);
 
         window.on_window_should_close(cx, |_window, cx| {
+            #[cfg(windows)]
+            cx.global::<AppServices>().save_window_bounds();
             let close_action = cx.global::<AppServices>().close_action();
             if close_action == CloseAction::Quit {
                 if let Ok(mut guard) = cx.global::<AppServices>().main_window.lock() {
@@ -177,20 +229,27 @@ pub fn open_or_focus_main_window(cx: &mut App, open_new_dialog: bool) {
             true
         });
 
-        let view = cx.new(|cx| PurrAppView::new(initial_snapshot, window, cx));
-        if open_new_dialog {
-            view.update(cx, |v, cx| v.open_new_task_dialog(window, cx));
-        }
-        window.activate_window();
-        view
+        cx.new(|cx| PurrAppView::new(initial_snapshot, window, cx))
     }) {
         Ok((handle, view)) => {
+            #[cfg(windows)]
+            {
+                if let Some(p) = &placement {
+                    crate::win32_window::apply_purrdl_window_placement(p);
+                }
+                bring_purrdl_window_to_front();
+                view.read(cx).sync_taskbar();
+            }
             if let Ok(mut guard) = cx.global::<AppServices>().main_window.lock() {
                 *guard = Some((handle, view));
             }
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-            #[cfg(windows)]
-            bring_purrdl_window_to_front();
+            // The component Root must exist before opening shell-target dialogs.
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                if open_new_dialog {
+                    open_new_task_dialog_with_targets(targets, window, cx);
+                }
+            });
             cx.activate(true);
             tracing::info!("PurrDL main window opened");
         }

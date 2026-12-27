@@ -1,18 +1,25 @@
 //! Headless background daemon (`purrdl.exe` without `--ui`).
 
 use crate::autostart;
+use crate::cli_args::GuiCliArgs;
 use crate::format::format_bytes;
-use crate::ipc::{DaemonCallbacks, ENV_IPC_PORT, ENV_IPC_TOKEN, IpcPush, IpcServerHandle};
+use crate::ipc::{
+    DaemonCallbacks, ENV_IPC_PORT, ENV_IPC_TOKEN, IpcClient, IpcPush, IpcServerHandle,
+};
 use crate::notify::{self, NotifyClickAction};
-use crate::tray::{TrayCommand, init_tray_icon};
-use purrdl_core::{AppConfig, EngineEvent, EngineHandle, RpcEndpointInfo, TaskId};
+use crate::power;
+use crate::tray::{TrayCommand, init_tray_icon, update_tray_tooltip};
+use purrdl_core::{
+    AppConfig, EngineEvent, EngineHandle, IpcEndpointInfo, PostCompleteAction, RpcEndpointInfo,
+    TaskId,
+};
 use purrdl_rpc::RpcServerHandle;
 use single_instance::SingleInstance;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct DaemonContext {
     engine: EngineHandle,
@@ -117,6 +124,19 @@ impl DaemonContext {
     }
 }
 
+fn apply_associations(torrent: Option<bool>, magnet: Option<bool>) {
+    if let Some(enabled) = torrent
+        && let Err(err) = crate::assoc::sync_torrent_association(enabled)
+    {
+        tracing::warn!("failed to sync .torrent association: {err}");
+    }
+    if let Some(enabled) = magnet
+        && let Err(err) = crate::assoc::sync_magnet_association(enabled)
+    {
+        tracing::warn!("failed to sync magnet: association: {err}");
+    }
+}
+
 impl DaemonCallbacks for DaemonContext {
     fn rpc_status_text(&self) -> String {
         self.rpc_status
@@ -126,7 +146,28 @@ impl DaemonCallbacks for DaemonContext {
     }
 
     fn restart_rpc_server(&self) {
-        self.restart_rpc_server_inner();
+        // IPC is already running on this runtime. Allow its other tasks to progress
+        // while the native startup path calls Runtime::block_on.
+        tokio::task::block_in_place(|| self.restart_rpc_server_inner());
+    }
+
+    fn wakeup_ui(&self, targets: Vec<String>, open_new_dialog: bool) {
+        let cmd = if !targets.is_empty() {
+            TrayCommand::OpenTargets(targets)
+        } else if open_new_dialog {
+            TrayCommand::NewDownload
+        } else {
+            TrayCommand::ShowWindow
+        };
+        let _ = self.cmd_tx.try_send(cmd);
+        (self.wake_loop)();
+    }
+
+    fn sync_associations(&self, torrent: bool, magnet: bool) {
+        apply_associations(
+            (torrent != crate::assoc::is_torrent_associated()).then_some(torrent),
+            (magnet != crate::assoc::is_magnet_associated()).then_some(magnet),
+        );
     }
 
     fn sync_autostart(&self, enabled: bool) {
@@ -141,11 +182,11 @@ impl DaemonCallbacks for DaemonContext {
     }
 }
 
-pub fn run_daemon(force_minimized: bool) {
+pub fn run_daemon(args: GuiCliArgs) {
     let instance = SingleInstance::new("io.purrdl.desktop.single_instance")
         .expect("failed to initialize single-instance lock");
     if !instance.is_single() {
-        notify_existing_instance();
+        notify_existing_instance(&args);
         return;
     }
     let _single_instance_guard = instance;
@@ -165,8 +206,13 @@ pub fn run_daemon(force_minimized: bool) {
     let engine = EngineHandle::start(&db_path, tokio_rt.handle().clone())
         .expect("failed to start PurrDL download engine");
 
-    let (cmd_tx, cmd_rx) = async_channel::bounded::<TrayCommand>(32);
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<TrayCommand>();
     let wake_loop = make_thread_waker();
+    #[cfg(windows)]
+    tokio_rt.spawn(crate::ipc::launch::listen(
+        cmd_tx.clone(),
+        Arc::clone(&wake_loop),
+    ));
 
     let ctx = Arc::new(DaemonContext {
         engine: engine.clone(),
@@ -179,7 +225,13 @@ pub fn run_daemon(force_minimized: bool) {
 
     ctx.restart_rpc_server_inner();
 
-    if engine.get_config().auto_start
+    let cfg = engine.get_config();
+    // Refresh moved executable paths only for handlers explicitly enabled by this user.
+    apply_associations(
+        cfg.assoc_torrent.then_some(true),
+        cfg.assoc_magnet.then_some(true),
+    );
+    if cfg.auto_start
         && let Err(err) = autostart::sync_autostart(true)
     {
         tracing::warn!("failed to refresh Windows auto-start entry: {err}");
@@ -191,29 +243,116 @@ pub fn run_daemon(force_minimized: bool) {
             Arc::clone(&ctx) as Arc<dyn DaemonCallbacks>,
         ))
         .expect("failed to start PurrDL local IPC server");
+    let endpoint = IpcEndpointInfo {
+        addr: ipc_server.local_addr.to_string(),
+        token: ipc_server.token.clone(),
+        pid: std::process::id(),
+    };
+    if let Err(err) = endpoint.save_default() {
+        tracing::warn!("failed to write ipc-endpoint.json: {err}");
+    }
 
     tracing::info!(
         ipc_port = ipc_server.local_addr.port(),
         "PurrDL background daemon ready (headless mode)"
     );
 
-    let _tray_icon = init_tray_icon(cmd_tx.clone(), Arc::clone(&wake_loop));
+    let tray_icon = init_tray_icon(cmd_tx.clone(), Arc::clone(&wake_loop));
     notify::install_click_handler(cmd_tx.clone(), Arc::clone(&wake_loop));
     spawn_notification_listener(&tokio_rt, engine.clone(), cmd_tx, Arc::clone(&wake_loop));
 
     let mut ui_child: Option<Child> = None;
-    let start_minimized = force_minimized || engine.get_config().start_minimized;
-    if !start_minimized {
-        ensure_ui_process(&mut ui_child, &ipc_server, false);
+    let start_minimized = args.force_minimized || cfg.start_minimized;
+    if !start_minimized || args.open_new_dialog || !args.targets.is_empty() {
+        ensure_ui_process(
+            &mut ui_child,
+            &ipc_server,
+            args.open_new_dialog,
+            args.targets,
+        );
     }
 
+    let mut shutdown_deadline: Option<Instant> = None;
     run_native_event_loop(&cmd_rx, |cmd| match cmd {
         TrayCommand::ShowWindow => {
-            ensure_ui_process(&mut ui_child, &ipc_server, false);
+            ensure_ui_process(&mut ui_child, &ipc_server, false, Vec::new());
             false
         }
         TrayCommand::NewDownload => {
-            ensure_ui_process(&mut ui_child, &ipc_server, true);
+            ensure_ui_process(&mut ui_child, &ipc_server, true, Vec::new());
+            false
+        }
+        TrayCommand::OpenTargets(targets) => {
+            ensure_ui_process(&mut ui_child, &ipc_server, true, targets);
+            false
+        }
+        TrayCommand::OpenDownloadDir => {
+            if let Err(err) = open::that(ctx.engine.get_config().download_dir) {
+                tracing::warn!("cannot open download directory: {err}");
+            }
+            false
+        }
+        TrayCommand::SetSpeedLimit(bps) => {
+            let mut config = ctx.engine.get_config();
+            config.max_overall_download_limit = bps;
+            if let Err(err) = ctx.engine.update_config(config) {
+                tracing::warn!("cannot update global download limit: {err}");
+            }
+            false
+        }
+        TrayCommand::SetPostAction(action) => {
+            ctx.engine.set_post_complete_action(action);
+            false
+        }
+        TrayCommand::Sleep => {
+            notify::show_notification(
+                "全部下载已完成 · 系统即将进入睡眠",
+                "PurrDL",
+                false,
+                NotifyClickAction::ShowWindow,
+            );
+            if let Err(err) = power::trigger_system_sleep() {
+                tracing::warn!("cannot suspend system: {err}");
+            }
+            false
+        }
+        TrayCommand::Shutdown => {
+            notify::show_notification(
+                "全部下载已完成 · 系统将在 30 秒后自动关机",
+                "可在托盘「全部完成后」菜单取消关机倒计时",
+                false,
+                NotifyClickAction::ShowWindow,
+            );
+            match power::schedule_system_shutdown(30) {
+                Ok(()) => shutdown_deadline = Some(Instant::now() + Duration::from_secs(30)),
+                Err(err) => tracing::warn!("cannot schedule shutdown: {err}"),
+            }
+            false
+        }
+        TrayCommand::CancelShutdown => {
+            // Never abort a shutdown that was not requested by this daemon.
+            if shutdown_deadline.is_some_and(|deadline| deadline > Instant::now()) {
+                match power::abort_system_shutdown() {
+                    Ok(()) => {
+                        shutdown_deadline = None;
+                        notify::show_notification(
+                            "PurrDL",
+                            "已取消自动关机",
+                            false,
+                            NotifyClickAction::None,
+                        );
+                    }
+                    Err(err) => tracing::warn!("cannot cancel shutdown: {err}"),
+                }
+            }
+            false
+        }
+        TrayCommand::UpdateTooltip {
+            active_count,
+            down_bps,
+            up_bps,
+        } => {
+            update_tray_tooltip(tray_icon.as_ref(), active_count, down_bps, up_bps);
             false
         }
         TrayCommand::PauseAll => {
@@ -237,9 +376,19 @@ pub fn run_daemon(force_minimized: bool) {
     });
 
     tracing::info!("PurrDL daemon shutting down...");
+    IpcEndpointInfo::remove_default();
     ipc_server.stop();
     terminate_ui_child(&mut ui_child);
     ctx.shutdown_all();
+}
+
+fn completion_command(action: PostCompleteAction) -> Option<TrayCommand> {
+    match action {
+        PostCompleteAction::None => None,
+        PostCompleteAction::Quit => Some(TrayCommand::Quit),
+        PostCompleteAction::Sleep => Some(TrayCommand::Sleep),
+        PostCompleteAction::Shutdown => Some(TrayCommand::Shutdown),
+    }
 }
 
 fn spawn_notification_listener(
@@ -250,8 +399,31 @@ fn spawn_notification_listener(
 ) {
     let rx = engine.subscribe();
     rt.spawn(async move {
+        let mut last_tip = None;
         while let Ok(event) = rx.recv().await {
             match event {
+                EngineEvent::AllTasksFinished { action } => {
+                    if let Some(cmd) = completion_command(action) {
+                        let _ = cmd_tx.try_send(cmd);
+                        wake_loop();
+                    }
+                }
+                EngineEvent::Snapshot(purrdl_core::EngineSnapshot { stats, .. })
+                | EngineEvent::Tick(purrdl_core::EngineTick { stats, .. }) => {
+                    let tip = (stats.num_active, stats.download_speed, stats.upload_speed);
+                    if last_tip != Some(tip)
+                        && cmd_tx
+                            .try_send(TrayCommand::UpdateTooltip {
+                                active_count: stats.num_active,
+                                down_bps: stats.download_speed,
+                                up_bps: stats.upload_speed,
+                            })
+                            .is_ok()
+                    {
+                        last_tip = Some(tip);
+                        wake_loop();
+                    }
+                }
                 EngineEvent::TaskCompleted { id, path, filename } => {
                     let cfg = engine.get_config();
                     if cfg.notify_on_complete {
@@ -314,22 +486,32 @@ fn spawn_notification_listener(
     });
 }
 
+fn focus_ui(server: &IpcServerHandle, open_new_dialog: bool, targets: Vec<String>) {
+    server.push_to_ui(IpcPush::FocusWindow {
+        open_new_dialog: open_new_dialog && targets.is_empty(),
+    });
+    if !targets.is_empty() {
+        server.push_to_ui(IpcPush::OpenTargets { targets });
+    }
+}
+
 fn ensure_ui_process(
     ui_child: &mut Option<Child>,
     ipc_server: &IpcServerHandle,
     open_new_dialog: bool,
+    targets: Vec<String>,
 ) {
     if let Some(child) = ui_child.as_mut() {
         match child.try_wait() {
             Ok(Some(_)) => {
                 *ui_child = None;
             }
-            Ok(None) => {
-                if ipc_server.has_connected_ui() {
-                    ipc_server.push_to_ui(IpcPush::FocusWindow { open_new_dialog });
-                }
+            Ok(None) if ipc_server.ui_listening() => {
+                focus_ui(ipc_server, open_new_dialog, targets);
                 return;
             }
+            // A warm UI can disconnect just before the OS reports process exit.
+            Ok(None) => terminate_ui_child(ui_child),
             Err(_) => {
                 *ui_child = None;
             }
@@ -346,14 +528,27 @@ fn ensure_ui_process(
 
     let mut cmd = Command::new(exe);
     cmd.arg("--ui");
-    if open_new_dialog {
-        cmd.arg("--new-task");
+    // Base64 can exceed CreateProcessW's command line limit for a large batch.
+    // In that case use the reserved IPC stream instead of truncating it.
+    let encoded = GuiCliArgs::encode_targets_b64(&targets);
+    let via_ipc = encoded.as_ref().is_some_and(|s| s.len() > 28_000);
+    if !via_ipc {
+        if open_new_dialog {
+            cmd.arg("--new-task");
+        }
+        if let Some(encoded) = encoded {
+            cmd.arg("--targets-b64").arg(encoded);
+        }
     }
     cmd.env(ENV_IPC_PORT, ipc_server.local_addr.port().to_string());
     cmd.env(ENV_IPC_TOKEN, &ipc_server.token);
 
+    ipc_server.prepare_ui_launch();
     match cmd.spawn() {
         Ok(child) => {
+            if via_ipc {
+                focus_ui(ipc_server, open_new_dialog, targets);
+            }
             tracing::info!(pid = child.id(), "spawned on-demand PurrDL UI process");
             *ui_child = Some(child);
         }
@@ -376,7 +571,26 @@ fn terminate_ui_child(ui_child: &mut Option<Child>) {
     }
 }
 
-fn notify_existing_instance() {
+fn notify_existing_instance(args: &GuiCliArgs) {
+    if let Some(info) = IpcEndpointInfo::load_default()
+        && let Ok(addr) = info.addr.parse::<SocketAddr>()
+        && addr.ip().is_loopback()
+        && let Ok(client) = IpcClient::connect(addr, info.token)
+        && client
+            .wakeup(
+                args.targets.clone(),
+                args.open_new_dialog || !args.targets.is_empty(),
+            )
+            .is_ok()
+    {
+        return;
+    }
+    // The first instance may still be starting, before it publishes its port.
+    #[cfg(windows)]
+    if crate::ipc::launch::forward(args).is_ok() {
+        return;
+    }
+    // Legacy daemons only understand the HTTP focus request.
     let addr_str = RpcEndpointInfo::load_default()
         .and_then(|info| {
             info.url
@@ -500,5 +714,27 @@ fn run_native_event_loop(
         if on_cmd(cmd) {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_engine_actions_trigger_power_commands() {
+        assert_eq!(completion_command(PostCompleteAction::None), None);
+        assert_eq!(
+            completion_command(PostCompleteAction::Quit),
+            Some(TrayCommand::Quit)
+        );
+        assert_eq!(
+            completion_command(PostCompleteAction::Shutdown),
+            Some(TrayCommand::Shutdown)
+        );
+        assert_eq!(
+            completion_command(PostCompleteAction::Sleep),
+            Some(TrayCommand::Sleep)
+        );
     }
 }
