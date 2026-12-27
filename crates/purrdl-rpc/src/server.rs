@@ -1,4 +1,4 @@
-use crate::methods::{RpcPushCallback, dispatch_request_with_hook};
+use crate::methods::{RpcPushCallback, RpcShutdownCallback, dispatch_request_with_hooks};
 use crate::protocol::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -23,6 +23,27 @@ struct RpcState {
     engine: EngineHandle,
     on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     on_push: Option<Arc<RpcPushCallback>>,
+    on_shutdown: Option<Arc<RpcShutdownCallback>>,
+}
+
+impl RpcState {
+    fn dispatch(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+        dispatch_request_with_hooks(
+            &self.engine,
+            req,
+            self.on_push.as_deref(),
+            self.on_shutdown.as_deref(),
+        )
+    }
+
+    fn dispatch_item(&self, item: Value) -> JsonRpcResponse {
+        match serde_json::from_value(item) {
+            Ok(req) => self.dispatch(req),
+            Err(err) => {
+                JsonRpcResponse::err(Value::Null, JsonRpcError::invalid_request(err.to_string()))
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,6 +73,18 @@ impl RpcServerHandle {
         on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
         on_push: Option<Arc<RpcPushCallback>>,
     ) -> std::io::Result<Self> {
+        Self::start_with_hooks(listen_addr, engine, on_wakeup, on_push, None).await
+    }
+
+    /// A shutdown hook lets the host coordinate application exit. Without one, the
+    /// authenticated shutdown methods stop the engine directly.
+    pub async fn start_with_hooks(
+        listen_addr: &str,
+        engine: EngineHandle,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_push: Option<Arc<RpcPushCallback>>,
+        on_shutdown: Option<Arc<RpcShutdownCallback>>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
@@ -59,6 +92,7 @@ impl RpcServerHandle {
             engine,
             on_wakeup,
             on_push,
+            on_shutdown,
         };
         let app = Router::new()
             .route("/jsonrpc", post(handle_post_rpc).get(handle_get_or_ws_rpc))
@@ -112,27 +146,16 @@ async fn handle_post_rpc(State(state): State<RpcState>, body: String) -> Respons
         }
     };
 
-    let on_push = state.on_push.as_deref();
     match parsed {
         Value::Array(items) => {
-            let mut responses = Vec::with_capacity(items.len());
-            for item in items {
-                match serde_json::from_value::<JsonRpcRequest>(item) {
-                    Ok(req) => {
-                        responses.push(dispatch_request_with_hook(&state.engine, req, on_push))
-                    }
-                    Err(err) => responses.push(JsonRpcResponse::err(
-                        Value::Null,
-                        JsonRpcError::invalid_request(err.to_string()),
-                    )),
-                }
-            }
+            let responses: Vec<_> = items
+                .into_iter()
+                .map(|item| state.dispatch_item(item))
+                .collect();
             Json(responses).into_response()
         }
         other => match serde_json::from_value::<JsonRpcRequest>(other) {
-            Ok(req) => {
-                Json(dispatch_request_with_hook(&state.engine, req, on_push)).into_response()
-            }
+            Ok(req) => Json(state.dispatch(req)).into_response(),
             Err(err) => (
                 StatusCode::BAD_REQUEST,
                 Json(JsonRpcResponse::err(
@@ -151,8 +174,7 @@ async fn handle_get_or_ws_rpc(
     State(state): State<RpcState>,
 ) -> Response {
     if let Ok(ws) = ws {
-        return ws
-            .on_upgrade(move |socket| handle_ws_connection(socket, state.engine, state.on_push));
+        return ws.on_upgrade(move |socket| handle_ws_connection(socket, state));
     }
 
     let Some(method) = query.method else {
@@ -200,21 +222,12 @@ async fn handle_get_or_ws_rpc(
         method,
         params,
     };
-    Json(dispatch_request_with_hook(
-        &state.engine,
-        req,
-        state.on_push.as_deref(),
-    ))
-    .into_response()
+    Json(state.dispatch(req)).into_response()
 }
 
-async fn handle_ws_connection(
-    socket: WebSocket,
-    engine: EngineHandle,
-    on_push: Option<Arc<RpcPushCallback>>,
-) {
+async fn handle_ws_connection(socket: WebSocket, state: RpcState) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let events_rx = engine.subscribe();
+    let events_rx = state.engine.subscribe();
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
 
@@ -268,32 +281,13 @@ async fn handle_ws_connection(
             Message::Text(text) => {
                 let reply_json = match serde_json::from_str::<Value>(&text) {
                     Ok(Value::Array(items)) => {
-                        let hook = on_push.as_deref();
-                        let resps: Vec<JsonRpcResponse> = items
+                        let resps: Vec<_> = items
                             .into_iter()
-                            .map(
-                                |item| match serde_json::from_value::<JsonRpcRequest>(item) {
-                                    Ok(req) => dispatch_request_with_hook(&engine, req, hook),
-                                    Err(err) => JsonRpcResponse::err(
-                                        Value::Null,
-                                        JsonRpcError::invalid_request(err.to_string()),
-                                    ),
-                                },
-                            )
+                            .map(|item| state.dispatch_item(item))
                             .collect();
                         serde_json::to_string(&resps).ok()
                     }
-                    Ok(other) => {
-                        let hook = on_push.as_deref();
-                        let resp = match serde_json::from_value::<JsonRpcRequest>(other) {
-                            Ok(req) => dispatch_request_with_hook(&engine, req, hook),
-                            Err(err) => JsonRpcResponse::err(
-                                Value::Null,
-                                JsonRpcError::invalid_request(err.to_string()),
-                            ),
-                        };
-                        serde_json::to_string(&resp).ok()
-                    }
+                    Ok(other) => serde_json::to_string(&state.dispatch_item(other)).ok(),
                     Err(err) => {
                         let resp = JsonRpcResponse::err(
                             Value::Null,

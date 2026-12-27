@@ -48,6 +48,12 @@ impl JsonRpcResponse {
     }
 }
 
+impl From<purrdl_core::CoreError> for JsonRpcError {
+    fn from(error: purrdl_core::CoreError) -> Self {
+        Self::internal(error.to_string())
+    }
+}
+
 impl JsonRpcError {
     pub fn parse_error(msg: impl Into<String>) -> Self {
         Self {
