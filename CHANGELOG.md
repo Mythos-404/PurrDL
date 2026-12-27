@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/Mythos-404/PurrDL/compare/v0.4.0...v0.5.0) - 2026-12-27
+
+### Added
+
+- *(gui)* add virtualized list, task detail drawer, advanced dialog, collapsible sidebar, and Win32 integrations
+
 ## [0.4.0](https://github.com/Mythos-404/PurrDL/compare/v0.3.0...v0.4.0) - 2026-12-06
 
 ### Added
