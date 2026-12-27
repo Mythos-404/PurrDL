@@ -4,6 +4,70 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Available bytes for this caller on the filesystem that will contain `path`.
+pub fn query_available_disk_space(path: &Path) -> Option<u64> {
+    let absolute = std::path::absolute(path).ok()?;
+    let dir = absolute.ancestors().find(|p| p.is_dir())?;
+    available_bytes(dir)
+}
+
+#[cfg(windows)]
+fn available_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: the directory is NUL-terminated and the only requested output is writable.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(unix)]
+fn available_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::uninit();
+    // SAFETY: statvfs initializes the output structure on success.
+    let stats = unsafe {
+        if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stats.assume_init()
+    };
+    let bytes = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+    Some(bytes.min(u128::from(u64::MAX)) as u64)
+}
+
+pub fn ensure_disk_space(dir: &Path, total_length: u64, already_on_disk: u64) -> CoreResult<()> {
+    let required = total_length.saturating_sub(already_on_disk);
+    if required > 0
+        && let Some(available) = query_available_disk_space(dir)
+        && available < required
+    {
+        return Err(CoreError::InsufficientDiskSpace {
+            required,
+            available,
+            path: dir.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Lock-free positional writer backed by a shared OS file descriptor.
 #[derive(Clone)]
 pub struct RandomAccessFile {

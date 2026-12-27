@@ -1132,6 +1132,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6298,6 +6307,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "clap_complete",
  "console",
  "indicatif",
  "purrdl-core",
@@ -6322,13 +6332,16 @@ dependencies = [
  "directories",
  "futures-util",
  "governor 0.8.1",
+ "libc",
  "librqbit",
+ "md-5",
  "percent-encoding",
  "rand 0.8.8",
  "redb",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -6343,6 +6356,7 @@ version = "0.4.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
+ "chrono",
  "gpui-kit",
  "open",
  "purrdl-core",
@@ -6356,6 +6370,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "winresource",
 ]
 
 [[package]]
@@ -10060,6 +10075,16 @@ checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
+ "version_check",
 ]
 
 [[package]]

@@ -1,7 +1,8 @@
+mod controls;
 mod runtime;
 
-use crate::bt::{BtManager, is_magnet_url, parse_magnet_metadata, parse_torrent_metadata};
-use crate::config::AppConfig;
+use crate::bt::{BtManager, is_magnet_url, parse_magnet_metadata, preview_torrent_bytes};
+use crate::config::{AppConfig, PostCompleteAction};
 use crate::error::{CoreError, CoreResult};
 use crate::events::EngineEvent;
 use crate::limiter::BandwidthLimiter;
@@ -10,18 +11,24 @@ use crate::model::{
     TaskRecord, TaskSnapshot, TaskStatus, now_ms,
 };
 use crate::storage::Storage;
-use crate::worker::{CancelReason, SegmentPool, WorkerTuning, derive_filename};
+use crate::worker::{CancelReason, MirrorPool, SegmentPool, WorkerTuning, derive_filename};
+use controls::validate_http_urls;
 pub(crate) use runtime::compact_process_heap;
-use runtime::{compute_global_stats, progress_broadcaster_loop, scheduler_loop, snapshot_entry};
+use runtime::{
+    compute_global_stats, current_local_minutes_since_midnight, progress_broadcaster_loop,
+    scheduler_loop, snapshot_entry,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
 pub(super) struct ActiveRuntime {
     pub(super) cancel_tx: watch::Sender<CancelReason>,
+    pub(super) verifying_atomic: Arc<AtomicBool>,
+    pub(super) mirrors_slot: Arc<Mutex<Option<Arc<MirrorPool>>>>,
     pub(super) pool_slot: Arc<Mutex<Option<Arc<SegmentPool>>>>,
     pub(super) heuristic_slot: Arc<Mutex<Option<HeuristicInfo>>>,
     pub(super) bt_slot: Arc<Mutex<Option<BtInfo>>>,
@@ -36,6 +43,7 @@ pub(super) struct ActiveRuntime {
 pub(super) struct TaskEntry {
     pub(super) record: TaskRecord,
     pub(super) runtime: Option<Arc<ActiveRuntime>>,
+    pub(super) delayed_until_ms: u64,
 }
 
 pub(super) struct EngineState {
@@ -43,6 +51,7 @@ pub(super) struct EngineState {
     pub(super) tasks: BTreeMap<TaskId, TaskEntry>,
     pub(super) subscribers: Vec<async_channel::Sender<EngineEvent>>,
     pub(super) stopped_total: usize,
+    pub(super) post_complete_action: PostCompleteAction,
 }
 
 pub(super) struct EngineInner {
@@ -75,6 +84,7 @@ impl EngineHandle {
         tokio_handle: tokio::runtime::Handle,
         tuning: WorkerTuning,
     ) -> CoreResult<Self> {
+        let db_path = db_path.as_ref();
         let storage = Storage::open(db_path)?;
         let config = storage.load_config()?.unwrap_or_default().normalized();
         let saved_tasks = storage.load_all_tasks()?;
@@ -95,16 +105,14 @@ impl EngineHandle {
                 TaskEntry {
                     record,
                     runtime: None,
+                    delayed_until_ms: 0,
                 },
             );
         }
 
-        let global_limiter = BandwidthLimiter::new(config.max_overall_download_limit);
-        let bt_manager = Arc::new(BtManager::new(
-            config.bt_seed_after_complete,
-            config.max_overall_download_limit,
-            config.bt_max_upload_limit,
-        ));
+        let effective = config.effective_download_limit_at(current_local_minutes_since_midnight());
+        let global_limiter = BandwidthLimiter::new(effective);
+        let bt_manager = Arc::new(BtManager::for_database(db_path, &config, effective));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let inner = Arc::new(EngineInner {
@@ -114,6 +122,7 @@ impl EngineHandle {
                 tasks,
                 subscribers: Vec::new(),
                 stopped_total,
+                post_complete_action: PostCompleteAction::None,
             }),
             global_limiter,
             bt_manager,
@@ -175,107 +184,47 @@ impl EngineHandle {
                 .unwrap_or(magnet_name);
             (TaskKind::BitTorrent, name, Some(hash))
         } else {
-            for u in &cleaned_urls {
-                let parsed =
-                    url::Url::parse(u).map_err(|e| CoreError::InvalidUrl(format!("{u}: {e}")))?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    return Err(CoreError::InvalidUrl(format!(
-                        "unsupported scheme '{}'",
-                        parsed.scheme()
-                    )));
-                }
-            }
+            validate_http_urls(&cleaned_urls)?;
             let name = derive_filename(options.out.as_deref(), None, &cleaned_urls[0]);
             (TaskKind::Http, name, None)
         };
 
+        self.enqueue(cleaned_urls, initial_name, kind, info_hash, options, None)
+    }
+
+    fn enqueue(
+        &self,
+        urls: Vec<String>,
+        initial_name: String,
+        kind: TaskKind,
+        info_hash: Option<String>,
+        options: TaskOptions,
+        torrent: Option<(Vec<u8>, crate::bt::TorrentPreview)>,
+    ) -> CoreResult<TaskId> {
         let id = TaskId::generate();
         let now = now_ms();
-
-        let record = {
+        {
             let mut state = self.inner.state.write().expect("state poisoned");
-            let dir = options
-                .dir
-                .clone()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| state.config.download_dir.clone());
+            let dir = state
+                .config
+                .resolve_download_dir(options.dir.as_deref(), &initial_name);
             let status = if options.pause_on_add {
                 TaskStatus::Paused
             } else {
                 TaskStatus::Waiting
             };
-
+            let (torrent_bytes, total_length, files) = match torrent {
+                Some((bytes, preview)) => (
+                    Some(bytes),
+                    Some(preview.total_length),
+                    preview.snapshots(options.selected_files.as_deref()),
+                ),
+                None => (None, None, Vec::new()),
+            };
             let record = TaskRecord {
                 id: id.clone(),
                 kind,
-                urls: cleaned_urls,
-                dir,
-                filename: initial_name,
-                status,
-                total_length: None,
-                completed_length: 0,
-                supports_range: false,
-                etag: None,
-                last_modified: None,
-                segments: Vec::new(),
-                options,
-                info_hash,
-                torrent_bytes: None,
-                error_message: None,
-                created_at_ms: now,
-                updated_at_ms: now,
-            };
-            state.tasks.insert(
-                id.clone(),
-                TaskEntry {
-                    record: record.clone(),
-                    runtime: None,
-                },
-            );
-            record
-        };
-
-        self.inner.storage.save_task(&record)?;
-        self.inner.broadcast(EngineEvent::TaskAdded(id.clone()));
-        self.inner.broadcast_snapshot();
-        self.inner.schedule_notify.notify_one();
-        Ok(id)
-    }
-
-    pub fn add_torrent(&self, torrent_bytes: Vec<u8>, options: TaskOptions) -> CoreResult<TaskId> {
-        if torrent_bytes.is_empty() {
-            return Err(CoreError::InvalidUrl("empty .torrent payload".into()));
-        }
-        let (parsed_name, total_length, info_hash) = parse_torrent_metadata(&torrent_bytes)?;
-        let initial_name = options
-            .out
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(crate::writer::sanitize_filename)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(parsed_name);
-
-        let id = TaskId::generate();
-        let now = now_ms();
-
-        let record = {
-            let mut state = self.inner.state.write().expect("state poisoned");
-            let dir = options
-                .dir
-                .clone()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| state.config.download_dir.clone());
-            let status = if options.pause_on_add {
-                TaskStatus::Paused
-            } else {
-                TaskStatus::Waiting
-            };
-
-            let record = TaskRecord {
-                id: id.clone(),
-                kind: TaskKind::BitTorrent,
-                urls: vec![format!("magnet:?xt=urn:btih:{info_hash}")],
+                urls,
                 dir,
                 filename: initial_name,
                 status,
@@ -286,27 +235,54 @@ impl EngineHandle {
                 last_modified: None,
                 segments: Vec::new(),
                 options,
-                info_hash: Some(info_hash),
-                torrent_bytes: Some(torrent_bytes),
+                info_hash,
+                torrent_bytes,
+                files,
+                checksum_verified: None,
+                allow_etag_mismatch_on_resume: false,
+                queue_order: state.next_order(now),
+                retry_count: 0,
                 error_message: None,
                 created_at_ms: now,
                 updated_at_ms: now,
             };
+            self.inner.storage.save_task(&record)?;
             state.tasks.insert(
                 id.clone(),
                 TaskEntry {
-                    record: record.clone(),
+                    record,
                     runtime: None,
+                    delayed_until_ms: 0,
                 },
             );
-            record
-        };
-
-        self.inner.storage.save_task(&record)?;
-        self.inner.broadcast(EngineEvent::TaskAdded(id.clone()));
+            state.emit(EngineEvent::TaskAdded(id.clone()));
+        }
         self.inner.broadcast_snapshot();
         self.inner.schedule_notify.notify_one();
         Ok(id)
+    }
+
+    pub fn add_torrent(&self, torrent_bytes: Vec<u8>, options: TaskOptions) -> CoreResult<TaskId> {
+        if torrent_bytes.is_empty() {
+            return Err(CoreError::InvalidUrl("empty .torrent payload".into()));
+        }
+        let preview = preview_torrent_bytes(&torrent_bytes)?;
+        let initial_name = options
+            .out
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::writer::sanitize_filename)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| preview.name.clone());
+        self.enqueue(
+            vec![format!("magnet:?xt=urn:btih:{}", preview.info_hash)],
+            initial_name,
+            TaskKind::BitTorrent,
+            Some(preview.info_hash.clone()),
+            options,
+            Some((torrent_bytes, preview)),
+        )
     }
 
     pub fn pause(&self, id: &TaskId) -> CoreResult<()> {
@@ -322,14 +298,15 @@ impl EngineHandle {
                     if let Some(ref rt) = entry.runtime {
                         let _ = rt.cancel_tx.send(CancelReason::Pause);
                     }
-                    None
+                    false
                 }
                 TaskStatus::Waiting => {
                     entry.record.status = TaskStatus::Paused;
                     entry.record.updated_at_ms = now_ms();
-                    Some(entry.record.clone())
+                    self.inner.storage.save_task(&entry.record)?;
+                    true
                 }
-                TaskStatus::Paused => None,
+                TaskStatus::Paused => false,
                 other => {
                     return Err(CoreError::InvalidState(format!(
                         "cannot pause task in state {:?}",
@@ -339,8 +316,7 @@ impl EngineHandle {
             }
         };
 
-        if let Some(rec) = updated {
-            self.inner.storage.save_task(&rec)?;
+        if updated {
             self.inner.broadcast(EngineEvent::TaskPaused(id.clone()));
             self.inner.broadcast_snapshot();
         }
@@ -366,9 +342,7 @@ impl EngineHandle {
                     _ => {}
                 }
             }
-        }
-        for rec in to_save {
-            let _ = self.inner.storage.save_task(&rec);
+            self.inner.storage.save_tasks_batch(&to_save)?;
         }
         self.inner.broadcast_snapshot();
         Ok(())
@@ -384,12 +358,15 @@ impl EngineHandle {
 
             match entry.record.status {
                 TaskStatus::Paused | TaskStatus::Error => {
+                    entry.delayed_until_ms = 0;
+                    entry.record.retry_count = 0;
                     entry.record.status = TaskStatus::Waiting;
                     entry.record.error_message = None;
                     entry.record.updated_at_ms = now_ms();
-                    Some(entry.record.clone())
+                    self.inner.storage.save_task(&entry.record)?;
+                    true
                 }
-                TaskStatus::Active | TaskStatus::Waiting => None,
+                TaskStatus::Active | TaskStatus::Waiting => false,
                 other => {
                     return Err(CoreError::InvalidState(format!(
                         "cannot resume task in state {:?}",
@@ -399,8 +376,7 @@ impl EngineHandle {
             }
         };
 
-        if let Some(rec) = updated {
-            self.inner.storage.save_task(&rec)?;
+        if updated {
             self.inner.broadcast_snapshot();
             self.inner.schedule_notify.notify_one();
         }
@@ -413,15 +389,15 @@ impl EngineHandle {
             let mut state = self.inner.state.write().expect("state poisoned");
             for entry in state.tasks.values_mut() {
                 if matches!(entry.record.status, TaskStatus::Paused | TaskStatus::Error) {
+                    entry.delayed_until_ms = 0;
+                    entry.record.retry_count = 0;
                     entry.record.status = TaskStatus::Waiting;
                     entry.record.error_message = None;
                     entry.record.updated_at_ms = now_ms();
                     to_save.push(entry.record.clone());
                 }
             }
-        }
-        for rec in to_save {
-            let _ = self.inner.storage.save_task(&rec);
+            self.inner.storage.save_tasks_batch(&to_save)?;
         }
         self.inner.broadcast_snapshot();
         self.inner.schedule_notify.notify_one();
@@ -442,6 +418,16 @@ impl EngineHandle {
         };
 
         let _ = self.inner.storage.delete_task(id);
+        if removed.kind == TaskKind::BitTorrent
+            && removed.status != TaskStatus::Active
+            && let Some(hash) = removed.info_hash.clone()
+        {
+            let manager = Arc::clone(&self.inner.bt_manager);
+            let task_id = id.clone();
+            self.tokio_handle.spawn(async move {
+                manager.forget(&task_id, &hash).await;
+            });
+        }
 
         if delete_files {
             let temp = removed.temp_path();
@@ -510,17 +496,20 @@ impl EngineHandle {
     }
 
     pub fn tell_active(&self) -> Vec<TaskSnapshot> {
-        self.list_tasks()
-            .into_iter()
-            .filter(|t| t.status == TaskStatus::Active)
-            .collect()
+        let state = self.inner.state.read().expect("state poisoned");
+        let mut active: Vec<_> = state
+            .tasks
+            .values()
+            .filter(|e| e.record.status == TaskStatus::Active)
+            .map(snapshot_entry)
+            .collect();
+        active.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        active
     }
 
     pub fn tell_waiting(&self) -> Vec<TaskSnapshot> {
-        self.list_tasks()
-            .into_iter()
-            .filter(|t| matches!(t.status, TaskStatus::Waiting | TaskStatus::Paused))
-            .collect()
+        let state = self.inner.state.read().expect("state poisoned");
+        state.queued().into_iter().map(snapshot_entry).collect()
     }
 
     pub fn tell_stopped(&self) -> Vec<TaskSnapshot> {
@@ -542,14 +531,10 @@ impl EngineHandle {
 
     pub fn update_config(&self, config: AppConfig) -> CoreResult<()> {
         let normalized = config.normalized();
-        self.inner.storage.save_config(&normalized)?;
-        self.inner
-            .global_limiter
-            .set_limit(normalized.max_overall_download_limit);
-        self.inner.bt_manager.sync_config(&normalized);
-
         {
             let mut state = self.inner.state.write().expect("state poisoned");
+            self.inner.storage.save_config(&normalized)?;
+            self.inner.apply_limits(&normalized);
             for entry in state.tasks.values() {
                 if let Some(ref rt) = entry.runtime
                     && entry.record.options.max_download_limit.is_none()

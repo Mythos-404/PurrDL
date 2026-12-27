@@ -11,17 +11,20 @@ pub use mirror::MirrorPool;
 pub use pool::{SegmentPool, WorkItem};
 pub use probe::{ProbeInfo, build_http_client, derive_filename, probe_url};
 
+use crate::checksum::{ChecksumSpec, verify_file_checksum};
 use crate::config::{AppConfig, FileConflictPolicy};
 use crate::error::{CoreError, CoreResult};
 use crate::limiter::BandwidthLimiter;
 use crate::model::{HeuristicInfo, HeuristicPhase, Segment, TaskRecord};
 use crate::storage::Storage;
-use crate::writer::{RandomAccessFile, resolve_unique_filename, sanitize_filename};
+use crate::writer::{
+    RandomAccessFile, ensure_disk_space, resolve_unique_filename, sanitize_filename,
+};
 use heuristic::extract_host_key;
 use probe::{build_custom_headers, probe_mirrors};
 use segmented::{SegmentedPlan, run_segmented_download};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use stream::single_stream_download;
@@ -75,13 +78,16 @@ pub struct DownloadRunContext {
     pub connections_atomic: Arc<AtomicUsize>,
     pub pool_slot: Arc<Mutex<Option<Arc<SegmentPool>>>>,
     pub heuristic_slot: Arc<Mutex<Option<HeuristicInfo>>>,
-    pub metadata_callback: Box<dyn Fn(ProbeInfo, String) + Send + Sync>,
+    pub verifying_atomic: Arc<AtomicBool>,
+    pub mirrors_slot: Arc<Mutex<Option<Arc<MirrorPool>>>>,
+    pub metadata_callback: Box<dyn Fn(&TaskRecord) + Send + Sync>,
 }
 
 pub enum DownloadOutcome {
     Completed {
         final_filename: String,
         total_length: u64,
+        verified_checksum: Option<ChecksumSpec>,
         segments: Vec<Segment>,
     },
     Skipped {
@@ -100,7 +106,12 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
         return Err(CoreError::InvalidUrl("empty URL list".to_string()));
     }
 
-    let mirrors = Arc::new(MirrorPool::new(ctx.record.urls.clone()));
+    let mirrors = ctx
+        .mirrors_slot
+        .lock()
+        .expect("mirrors slot poisoned")
+        .get_or_insert_with(|| Arc::new(MirrorPool::new(ctx.record.urls.clone())))
+        .clone();
     let probe_client = build_http_client(
         &ctx.record.options,
         &ctx.config,
@@ -108,14 +119,13 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
         ctx.tuning.read_stall_timeout,
     )?;
 
-    let is_resuming = !ctx.record.segments.is_empty() && ctx.record.temp_path().exists();
-    let probe = probe_mirrors(
-        &probe_client,
-        &ctx.record.urls,
-        &ctx.record.options,
-        &mirrors,
-    )
-    .await?;
+    let is_resuming = (!ctx.record.segments.is_empty() || ctx.record.completed_length > 0)
+        && ctx.record.temp_path().exists();
+    let probe = tokio::select! {
+        biased;
+        _ = ctx.cancel_rx.changed() => return Err(CoreError::Cancelled),
+        result = probe_mirrors(&probe_client, &ctx.record.options, &mirrors) => result?,
+    };
 
     let can_resume = if is_resuming {
         let size_matches = match (ctx.record.total_length, probe.total_length) {
@@ -126,7 +136,10 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
             (Some(old), Some(new)) => old == new,
             _ => true,
         };
-        size_matches && etag_matches && probe.supports_range
+        size_matches
+            && (etag_matches || ctx.record.allow_etag_mismatch_on_resume)
+            && probe.supports_range
+            && !ctx.record.segments.is_empty()
     } else {
         false
     };
@@ -141,6 +154,16 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
         ctx.record.filename.clone()
     } else {
         let desired = sanitize_filename(&probe.filename);
+        if ctx.config.auto_categorize
+            && ctx
+                .record
+                .options
+                .dir
+                .as_deref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            ctx.record.dir = ctx.config.resolve_download_dir(None, &desired);
+        }
         let desired_path = ctx.record.dir.join(&desired);
         if desired_path.exists() {
             match conflict_policy {
@@ -148,9 +171,9 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
                     let existing_len = std::fs::metadata(&desired_path)
                         .map(|m| m.len())
                         .unwrap_or_else(|_| probe.total_length.unwrap_or(0));
-                    let mut skip_probe = probe.clone();
-                    skip_probe.total_length = Some(existing_len);
-                    (ctx.metadata_callback)(skip_probe, desired.clone());
+                    ctx.record.total_length = Some(existing_len);
+                    ctx.record.filename = desired.clone();
+                    (ctx.metadata_callback)(&ctx.record);
                     return Ok(DownloadOutcome::Skipped {
                         final_filename: desired,
                         total_length: existing_len,
@@ -177,7 +200,16 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
     ctx.record.supports_range = probe.supports_range;
     ctx.record.etag = probe.etag.clone();
     ctx.record.last_modified = probe.last_modified.clone();
-    (ctx.metadata_callback)(probe.clone(), final_filename.clone());
+    if !can_resume {
+        ctx.record.segments.clear();
+        ctx.record.completed_length = 0;
+        ctx.completed_atomic.store(0, Ordering::Relaxed);
+    }
+    ctx.record.allow_etag_mismatch_on_resume = false;
+    (ctx.metadata_callback)(&ctx.record);
+    if let Some(total) = probe.total_length {
+        ensure_disk_space(&ctx.record.dir, total, ctx.record.completed_length)?;
+    }
 
     if *ctx.cancel_rx.borrow() != CancelReason::None {
         return Ok(cancel_to_outcome(
@@ -195,9 +227,10 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
         let file = RandomAccessFile::open_or_create(&temp_path, Some(0))?;
         file.sync_data().await?;
         drop(file);
-        finalize_file(&temp_path, &target_path)?;
+        verify_and_finalize(&ctx, &temp_path, &target_path).await?;
         return Ok(DownloadOutcome::Completed {
             final_filename,
+            verified_checksum: ctx.record.options.checksum.clone(),
             total_length: 0,
             segments: Vec::new(),
         });
@@ -249,10 +282,9 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
         }
     }
 
+    // Keep a durable range cursor even with one worker, so URL refresh can resume it.
     if let Some(total) = total_length
         && probe.supports_range
-        && total >= MIN_SPLIT_SIZE
-        && effective_ceiling > 1
     {
         return run_segmented_download(
             &ctx,
@@ -291,21 +323,25 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
         });
     }
 
-    // Single-stream download (either server lacks Range support, small file, or splits == 1).
-    let file = RandomAccessFile::open_or_create(&temp_path, total_length)?;
+    // Only a non-range or unknown-length response needs the streaming fallback.
+    let file = RandomAccessFile::open_or_create(&temp_path, Some(total_length.unwrap_or(0)))?;
+    let (mirror_id, url) = mirrors.acquire(None);
     let res = single_stream_download(
         probe_client,
-        probe.final_url,
+        url,
         custom_headers,
         file.clone(),
-        ctx.global_limiter,
-        ctx.task_limiter,
+        ctx.global_limiter.clone(),
+        ctx.task_limiter.clone(),
         ctx.tuning,
         ctx.cancel_rx.clone(),
         Arc::clone(&ctx.completed_atomic),
         Arc::clone(&ctx.connections_atomic),
+        &mirrors,
+        mirror_id,
     )
     .await;
+    mirrors.release(mirror_id);
 
     let reason = *ctx.cancel_rx.borrow();
     if reason != CancelReason::None {
@@ -318,13 +354,30 @@ pub async fn run_download_task(mut ctx: DownloadRunContext) -> CoreResult<Downlo
     let downloaded = res?;
     file.sync_data().await?;
     drop(file);
-    finalize_file(&temp_path, &target_path)?;
+    verify_and_finalize(&ctx, &temp_path, &target_path).await?;
 
     Ok(DownloadOutcome::Completed {
         final_filename,
+        verified_checksum: ctx.record.options.checksum.clone(),
         total_length: total_length.unwrap_or(downloaded),
         segments: Vec::new(),
     })
+}
+
+async fn acquire_bandwidth(
+    global: &BandwidthLimiter,
+    task: &BandwidthLimiter,
+    bytes: usize,
+    cancel: &mut watch::Receiver<CancelReason>,
+) -> bool {
+    if global.limit() == 0 && task.limit() == 0 {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => false,
+        _ = async { global.acquire(bytes).await; task.acquire(bytes).await; } => true,
+    }
 }
 
 pub(super) fn record_worker_join_result(
@@ -360,7 +413,27 @@ pub(super) fn cancel_to_outcome(
     }
 }
 
-pub(super) fn finalize_file(temp_path: &Path, target_path: &Path) -> CoreResult<()> {
+async fn verify_and_finalize(
+    ctx: &DownloadRunContext,
+    temp_path: &Path,
+    target_path: &Path,
+) -> CoreResult<()> {
+    if let Some(spec) = &ctx.record.options.checksum {
+        ctx.verifying_atomic.store(true, Ordering::Release);
+        let result = verify_file_checksum(temp_path, spec, &ctx.cancel_rx).await;
+        ctx.verifying_atomic.store(false, Ordering::Release);
+        if matches!(result, Err(CoreError::ChecksumMismatch { .. })) {
+            let _ = tokio::fs::remove_file(temp_path).await;
+        }
+        result?;
+    }
+    if *ctx.cancel_rx.borrow() != CancelReason::None {
+        return Err(CoreError::Cancelled);
+    }
+    finalize_file(temp_path, target_path)
+}
+
+fn finalize_file(temp_path: &Path, target_path: &Path) -> CoreResult<()> {
     if target_path.exists() {
         let _ = std::fs::remove_file(target_path);
     }

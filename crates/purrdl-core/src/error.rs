@@ -28,6 +28,20 @@ pub enum CoreError {
     #[error("remote file changed since download started")]
     RemoteFileChanged,
 
+    #[error("insufficient disk space on {path}: required {required} B, available {available} B")]
+    InsufficientDiskSpace {
+        required: u64,
+        available: u64,
+        path: String,
+    },
+
+    #[error("{algo} checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        algo: String,
+        expected: String,
+        actual: String,
+    },
+
     #[error("task cancelled")]
     Cancelled,
 

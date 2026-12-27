@@ -51,8 +51,8 @@ async fn segmented_download_with_work_stealing_matches_sha256() {
     let completed_path = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             match events.recv().await.unwrap() {
-                EngineEvent::Snapshot(s) => {
-                    if let Some(t) = s.tasks.iter().find(|t| t.id == id) {
+                EngineEvent::Tick(tick) => {
+                    if let Some(t) = tick.updated_tasks.iter().find(|t| t.id == id) {
                         max_observed_segments = max_observed_segments.max(t.segments.len());
                     }
                 }

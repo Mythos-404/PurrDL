@@ -5,7 +5,7 @@ use super::probe::{ProbeInfo, build_http_client};
 use super::transfer::segmented_worker_loop;
 use super::{
     CancelReason, DownloadOutcome, DownloadRunContext, MIN_SPLIT_SIZE, cancel_to_outcome,
-    finalize_file, record_worker_join_result,
+    record_worker_join_result, verify_and_finalize,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::model::{HeuristicInfo, HeuristicPhase, HostProfile};
@@ -374,7 +374,7 @@ pub(super) async fn run_segmented_download(
     if pool.is_all_done() {
         file.sync_data().await?;
         drop(file);
-        finalize_file(temp_path, target_path)?;
+        verify_and_finalize(ctx, temp_path, target_path).await?;
 
         // Persist learned per-host heuristic profile for future downloads from this host.
         if heuristic_enabled && let Some(ref host) = host_key {
@@ -396,6 +396,7 @@ pub(super) async fn run_segmented_download(
         return Ok(DownloadOutcome::Completed {
             final_filename,
             total_length: total,
+            verified_checksum: ctx.record.options.checksum.clone(),
             segments: durable_segments,
         });
     }

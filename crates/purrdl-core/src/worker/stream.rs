@@ -41,7 +41,10 @@ pub(super) async fn run_tail_hedge(
         .get(&url)
         .headers(custom_headers.clone())
         .header(RANGE, range_header);
-    if let Some(token) = if_range {
+    if let Some(token) = if_range
+        && mirror_idx == 0
+        && mirrors.mirror_count() == 1
+    {
         req = req.header(IF_RANGE, token);
     }
 
@@ -85,8 +88,9 @@ pub(super) async fn run_tail_hedge(
         match next {
             Some(Ok(chunk)) => {
                 let take = chunk.len().min(expected_len - buf.len());
-                global_limiter.acquire(take).await;
-                task_limiter.acquire(take).await;
+                if !super::acquire_bandwidth(global_limiter, task_limiter, take, cancel_rx).await {
+                    break;
+                }
                 buf.extend_from_slice(&chunk[..take]);
             }
             _ => break,
@@ -120,6 +124,8 @@ pub(super) async fn single_stream_download(
     mut cancel_rx: watch::Receiver<CancelReason>,
     completed_atomic: Arc<AtomicU64>,
     connections_atomic: Arc<AtomicUsize>,
+    mirrors: &MirrorPool,
+    mirror_id: usize,
 ) -> CoreResult<u64> {
     completed_atomic.store(0, Ordering::Relaxed);
     let resp = tokio::select! {
@@ -142,6 +148,8 @@ pub(super) async fn single_stream_download(
     let mut write_buf = Vec::with_capacity(WRITE_BUFFER_SIZE);
     let mut buf_start_offset = 0u64;
     let mut result = Ok(());
+    let mut sample_start = Instant::now();
+    let mut sample_offset = 0;
 
     loop {
         let next = tokio::select! {
@@ -167,8 +175,12 @@ pub(super) async fn single_stream_download(
                     continue;
                 }
                 let len = chunk.len();
-                global_limiter.acquire(len).await;
-                task_limiter.acquire(len).await;
+                if !super::acquire_bandwidth(&global_limiter, &task_limiter, len, &mut cancel_rx)
+                    .await
+                {
+                    result = Err(CoreError::Cancelled);
+                    break;
+                }
 
                 if !write_buf.is_empty() && write_buf.len() + len > WRITE_BUFFER_SIZE {
                     match file
@@ -199,6 +211,15 @@ pub(super) async fn single_stream_download(
                 }
                 offset += len as u64;
                 completed_atomic.store(offset, Ordering::Relaxed);
+                if sample_start.elapsed() >= std::time::Duration::from_millis(250) {
+                    mirrors.report_throughput(
+                        mirror_id,
+                        offset - sample_offset,
+                        sample_start.elapsed(),
+                    );
+                    sample_start = Instant::now();
+                    sample_offset = offset;
+                }
 
                 if write_buf.len() >= WRITE_BUFFER_SIZE {
                     match file
@@ -230,6 +251,7 @@ pub(super) async fn single_stream_download(
     }
 
     connections_atomic.fetch_sub(1, Ordering::Relaxed);
+    mirrors.report_throughput(mirror_id, offset - sample_offset, sample_start.elapsed());
     result?;
     Ok(offset)
 }

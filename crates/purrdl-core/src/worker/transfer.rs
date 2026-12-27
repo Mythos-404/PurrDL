@@ -162,7 +162,11 @@ async fn download_owned_segment(
             .get(&url)
             .headers(custom_headers.clone())
             .header(RANGE, range_header);
-        if let Some(token) = if_range {
+        // A mirror inserted after the probe must not inherit the original server's ETag.
+        if let Some(token) = if_range
+            && mirror_idx == 0
+            && mirrors.mirror_count() == 1
+        {
             req = req.header(IF_RANGE, token);
         }
 
@@ -254,7 +258,6 @@ async fn download_owned_segment(
         let stream_started = Instant::now();
         let mut window_started = Instant::now();
         let mut window_bytes = 0u64;
-        let rate_limited = global_limiter.limit() > 0 || task_limiter.limit() > 0;
 
         loop {
             if pool.is_segment_done(seg_id) {
@@ -295,8 +298,12 @@ async fn download_owned_segment(
                         break;
                     }
 
-                    global_limiter.acquire(allowed).await;
-                    task_limiter.acquire(allowed).await;
+                    if !super::acquire_bandwidth(global_limiter, task_limiter, allowed, cancel_rx)
+                        .await
+                    {
+                        stream_err = Some(CoreError::Cancelled);
+                        break;
+                    }
 
                     // Flush before exceeding WRITE_BUFFER_SIZE to avoid Vec capacity doubling.
                     if !write_buf.is_empty() && write_buf.len() + allowed > WRITE_BUFFER_SIZE {
@@ -345,7 +352,8 @@ async fn download_owned_segment(
                         window_started = Instant::now();
 
                         // Zombie / slow-connection kick-out when not rate-limited.
-                        if !rate_limited
+                        if global_limiter.limit() == 0
+                            && task_limiter.limit() == 0
                             && stream_started.elapsed() >= tuning.low_speed_grace
                             && current_bps < tuning.min_speed_bps as f64
                             && (mirrors.mirror_count() > 1

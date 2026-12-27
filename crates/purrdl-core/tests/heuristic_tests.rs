@@ -296,8 +296,8 @@ async fn lazy_ramp_up_progressively_scales_on_throttled_connections() {
     let completed_path = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match events.recv().await.unwrap() {
-                EngineEvent::Snapshot(s) => {
-                    if let Some(t) = s.tasks.iter().find(|t| t.id == id) {
+                EngineEvent::Tick(tick) => {
+                    if let Some(t) = tick.updated_tasks.iter().find(|t| t.id == id) {
                         max_observed_segments = max_observed_segments.max(t.segments.len());
                     }
                 }

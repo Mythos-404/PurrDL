@@ -1,12 +1,19 @@
+use crate::model::MirrorSnapshot;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct MirrorPool {
     inner: Mutex<Vec<MirrorEntry>>,
+    // Workers keep this stable key, never a vector offset, across network awaits.
+    next_id: AtomicUsize,
 }
 
+#[derive(Default)]
 struct MirrorEntry {
+    id: usize,
     url: String,
+    resolved: Option<String>,
     ewma_bps: f64,
     active_workers: usize,
     consecutive_failures: u32,
@@ -16,26 +23,81 @@ struct MirrorEntry {
 
 impl MirrorPool {
     pub fn new(urls: Vec<String>) -> Self {
+        let next_id = AtomicUsize::new(urls.len());
         let entries = urls
             .into_iter()
-            .map(|url| MirrorEntry {
+            .enumerate()
+            .map(|(id, url)| MirrorEntry {
+                id,
                 url,
-                ewma_bps: 0.0,
-                active_workers: 0,
-                consecutive_failures: 0,
-                cooldown_until: None,
-                total_bytes: 0,
+                ..Default::default()
             })
             .collect();
         Self {
             inner: Mutex::new(entries),
+            next_id,
         }
+    }
+
+    pub fn snapshot(&self) -> Vec<MirrorSnapshot> {
+        let now = Instant::now();
+        self.inner
+            .lock()
+            .expect("mirror pool poisoned")
+            .iter()
+            .map(|m| MirrorSnapshot {
+                url: m.url.clone(),
+                ewma_bps: m.ewma_bps as u64,
+                active_workers: m.active_workers,
+                consecutive_failures: m.consecutive_failures,
+                in_cooldown: m.cooldown_until.is_some_and(|until| until > now),
+                total_bytes: m.total_bytes,
+            })
+            .collect()
+    }
+
+    pub(super) fn candidates(&self) -> Vec<(usize, String)> {
+        self.inner
+            .lock()
+            .expect("mirror pool poisoned")
+            .iter()
+            .map(|m| (m.id, m.url.clone()))
+            .collect()
+    }
+
+    pub fn modify_uris(
+        &self,
+        del_uris: &[String],
+        add_uris: &[String],
+        position: Option<usize>,
+    ) -> (usize, usize) {
+        let mut list = self.inner.lock().expect("mirror pool poisoned");
+        let mut deleted = 0;
+        for url in del_uris {
+            if list.len() == 1 && add_uris.is_empty() {
+                break;
+            }
+            if let Some(pos) = list.iter().position(|m| m.url == *url) {
+                list.remove(pos);
+                deleted += 1;
+            }
+        }
+        let pos = position.unwrap_or(list.len()).min(list.len());
+        list.splice(
+            pos..pos,
+            add_uris.iter().map(|url| MirrorEntry {
+                id: self.next_id.fetch_add(1, Ordering::Relaxed),
+                url: url.clone(),
+                ..Default::default()
+            }),
+        );
+        (deleted, add_uris.len())
     }
 
     pub fn update_url(&self, idx: usize, resolved_url: String) {
         let mut list = self.inner.lock().expect("mirror pool poisoned");
-        if let Some(entry) = list.get_mut(idx) {
-            entry.url = resolved_url;
+        if let Some(entry) = list.iter_mut().find(|m| m.id == idx) {
+            entry.resolved = Some(resolved_url);
         }
     }
 
@@ -51,7 +113,7 @@ impl MirrorPool {
             let mut best_score = f64::NEG_INFINITY;
 
             for (idx, m) in entries.iter().enumerate() {
-                if !allow_avoid && avoid_idx == Some(idx) {
+                if !allow_avoid && avoid_idx == Some(m.id) {
                     continue;
                 }
                 let in_cooldown = m.cooldown_until.is_some_and(|until| until > now);
@@ -88,12 +150,15 @@ impl MirrorPool {
 
         let entry = &mut list[chosen];
         entry.active_workers += 1;
-        (chosen, entry.url.clone())
+        (
+            entry.id,
+            entry.resolved.as_ref().unwrap_or(&entry.url).clone(),
+        )
     }
 
     pub fn release(&self, idx: usize) {
         let mut list = self.inner.lock().expect("mirror pool poisoned");
-        if let Some(entry) = list.get_mut(idx) {
+        if let Some(entry) = list.iter_mut().find(|m| m.id == idx) {
             entry.active_workers = entry.active_workers.saturating_sub(1);
         }
     }
@@ -105,7 +170,7 @@ impl MirrorPool {
         let secs = elapsed.as_secs_f64().max(0.005);
         let sample_bps = bytes as f64 / secs;
         let mut list = self.inner.lock().expect("mirror pool poisoned");
-        if let Some(entry) = list.get_mut(idx) {
+        if let Some(entry) = list.iter_mut().find(|m| m.id == idx) {
             entry.consecutive_failures = 0;
             entry.cooldown_until = None;
             entry.total_bytes = entry.total_bytes.saturating_add(bytes);
@@ -119,7 +184,7 @@ impl MirrorPool {
 
     pub fn report_failure(&self, idx: usize) {
         let mut list = self.inner.lock().expect("mirror pool poisoned");
-        if let Some(entry) = list.get_mut(idx) {
+        if let Some(entry) = list.iter_mut().find(|m| m.id == idx) {
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             let backoff_secs = (2u64 << entry.consecutive_failures.min(4)).min(30);
             entry.cooldown_until = Some(Instant::now() + Duration::from_secs(backoff_secs));

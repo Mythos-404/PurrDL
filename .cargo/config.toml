@@ -1,0 +1,10 @@
+# Nightly's new trait solver needs coroutine outlives assumptions to prove
+# Send for librqbit 9.1's peer futures. Limit the workaround to this dependency.
+[unstable]
+profile-rustflags = true
+
+[profile.dev.package.librqbit]
+rustflags = ["-Zassumptions-on-binders=min_coroutines"]
+
+[profile.release.package.librqbit]
+rustflags = ["-Zassumptions-on-binders=min_coroutines"]

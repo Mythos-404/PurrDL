@@ -297,13 +297,12 @@ async fn probe_without_range(
 
 pub(super) async fn probe_mirrors(
     client: &Client,
-    urls: &[String],
     options: &TaskOptions,
     mirrors: &MirrorPool,
 ) -> CoreResult<ProbeInfo> {
     let mut last_err: Option<CoreError> = None;
-    for (idx, url) in urls.iter().enumerate() {
-        match probe_url(client, url, options).await {
+    for (idx, url) in mirrors.candidates() {
+        match probe_url(client, &url, options).await {
             Ok(info) => {
                 mirrors.update_url(idx, info.final_url.clone());
                 return Ok(info);
