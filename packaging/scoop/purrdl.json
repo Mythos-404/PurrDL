@@ -1,0 +1,26 @@
+{
+    "version": "0.4.0",
+    "description": "Lightweight multi-threaded downloader with a desktop app, CLI, BitTorrent and Aria2 JSON-RPC support.",
+    "homepage": "https://github.com/Mythos-404/PurrDL",
+    "license": "GPL-3.0-or-later",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Mythos-404/PurrDL/releases/download/v0.4.0/purrdl-v0.4.0-x86_64-pc-windows-msvc.zip",
+            "hash": "9361d5181ced985f97f501c81cadb7f6daf3e19f780da2f5f2c0fe94ed4d5b8b"
+        }
+    },
+    "bin": ["purrdl.exe", "pdl.exe"],
+    "shortcuts": [["purrdl.exe", "PurrDL"]],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Mythos-404/PurrDL/releases/download/v$version/purrdl-v$version-x86_64-pc-windows-msvc.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt",
+            "regex": "$sha256\\s+$basename"
+        }
+    }
+}

@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+
+PackageIdentifier: PurrDL.PurrDL
+PackageVersion: 0.4.0
+PackageLocale: en-US
+Publisher: Mythos-404
+PublisherSupportUrl: https://github.com/Mythos-404/PurrDL/issues
+PackageName: PurrDL
+PackageUrl: https://github.com/Mythos-404/PurrDL
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/Mythos-404/PurrDL/blob/main/LICENSE
+ShortDescription: Lightweight multi-threaded downloader with a desktop app and command-line client.
+Description: PurrDL supports HTTP, HTTPS, BitTorrent and magnet links. Manage downloads from the desktop, the pdl CLI or an Aria2 JSON-RPC 2.0 client.
+Tags: [aria2, bittorrent, cli, downloader, magnet]
+ReleaseNotesUrl: https://github.com/Mythos-404/PurrDL/releases/tag/v0.4.0
+ManifestType: locale
+ManifestVersion: 1.6.0

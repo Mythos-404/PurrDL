@@ -37,6 +37,18 @@
 
 ---
 
+## 安装
+
+从 [GitHub Releases](https://github.com/Mythos-404/PurrDL/releases) 下载适用于 Windows 或 Linux 的 x64 版本。
+
+- **Windows 安装版（NSIS）**：运行 `*-setup.exe`，为当前用户安装桌面端与 CLI。安装程序默认将安装目录加入用户 `PATH`，卸载时会清理程序文件、快捷方式、`PATH` 条目及 PurrDL 的文件关联。
+- **Windows 便携版**：解压 `.zip` 后直接运行 `purrdl.exe`（桌面端）或 `pdl.exe`（命令行），无需安装。
+- **Scoop**：在仓库根目录运行 `scoop install .\packaging\scoop\purrdl.json`，使用仓库内的 [Scoop 清单](packaging/scoop/purrdl.json) 安装。
+- **WinGet**：启用本地清单后，从 [Windows 发布工作流](https://github.com/Mythos-404/PurrDL/actions/workflows/release.yml) 的构建产物中提取 `PurrDL.PurrDL` 的 YAML 文件，执行 `winget install --manifest <清单目录>`。仓库中的[清单模板](packaging/winget/) 不含实际安装包的哈希值。
+- **Linux 命令行版**：解压 `pdl-*-x86_64-unknown-linux-gnu.tar.gz`，将 `pdl` 放入 `PATH` 中的目录，例如 `~/.local/bin`。
+
+---
+
 ## 核心特性
 
 ### 1. 三层启发式多线程下载引擎（`purrdl-core`）
@@ -46,20 +58,25 @@
 - **高吞吐无损传输**：
   - 单任务共享 HTTP/1.1 连接池（规避 HTTP/2 单 TCP 拥塞窗口瓶颈，同时避免重复构建 TLS 根证书库）；
   - 双游标无竞态分片窃取（Work-Stealing）+ 僵尸连接踢出 + 尾段对冲抢跑（Tail Hedging）；
-  - 多镜像源 EWMA 吞吐自适应调度与死源指数冷却；
-  - Windows NTFS 稀疏文件预分配（`FSCTL_SET_SPARSE`）+ 512 KiB 写缓冲零过冲复用 + 崩溃安全 2 秒批量断点落盘；
-  - 全局与单任务令牌桶限速支持运行时热更新。
+  - 下载中可随时增删镜像，`MirrorPool` 按 EWMA 吞吐量分配负载，对失败的镜像采用指数冷却。
+- **磁盘空间与完整性校验**：预分配稀疏文件前检查目标卷的可用空间（NTFS 使用 `FSCTL_SET_SPARSE`），复用 512 KiB 写缓冲，每 2 秒批量保存断点。指定校验值后，下载完成时流式读取文件，使用 SHA-256、SHA-1 或 MD5 校验，不匹配则删除损坏的文件。
+- **自动重试与刷新链接**：任务失败后自动退避重试。预签名链接过期时，用「刷新链接」（**Refresh URL**）替换为同一文件的新地址，即使 `ETag` 发生变化也会保留 `.purrdl` 中各分片的续传游标。
+- **自动分类与分时限速**：按扩展名自动归入压缩包（Archives）、程序（Programs）、视频（Videos）、音乐（Music）或文档（Documents）。全局与单任务令牌桶限速均可实时调整，也可按白天、夜间设置不同的带宽上限。
 
-### 2. 原生 GPUI 桌面界面、系统通知与自启动（`purrdl-gui`）
-- **单二进制双模式**：默认以纯 Win32 托盘守护模式常驻（不初始化 GPUI / Direct3D 11 / DirectWrite），打开界面时按需派生 `purrdl.exe --ui` 子进程。
-- **30 秒热重开宽限期**：点击 `×` 最小化到托盘后瞬间隐藏并暂停离屏渲染，30 秒内重开仅需 **10 ms**；超时自动退出 UI 子进程，由系统 100% 回收全部图形内存与线程。
-- **零依赖原生系统通知**：由后台守护进程直接通过 Win32 `Shell_NotifyIconW(NIF_INFO)` 推送 Windows 10/11 原生下载完成 / 远程推送 / 失败通知（关窗后后台依然生效，无需写入开始菜单快捷方式）；点击下载完成通知可直接打开下载目录并定位文件，点击推送/失败通知可唤起主窗口。
-- **一键开机自启动**：设置页支持一键开关 Windows 登录静默自启动（写入当前用户 `HKCU\...\Run`，附带 `--minimized` 静默驻留托盘）。
-- **现代交互体验**：自定义无边框标题栏、深/浅色主题一键切换、多段并发可视化进度条、剪贴板 HTTP / `magnet:?` 自动识别、原生 `.torrent` 文件选择对话框与零轮询系统托盘菜单。
+### 2. 原生 GPUI 桌面界面与 Windows 集成（`purrdl-gui`）
+- **按需启动界面**：Win32 托盘守护进程不初始化 GPUI、Direct3D 11 或 DirectWrite，仅在需要时派生 `purrdl.exe --ui`。关窗到托盘即暂停渲染，30 秒内重开仅需 **10 ms**；超时后 UI 子进程退出，释放图形内存。冷启动时恢复上次的窗口大小与位置。
+- **单实例唤醒**：`purrdl.exe <URL | magnet:? | file.torrent>` 通过 `ipc-endpoint.json` 唤醒已有实例并转发参数，关闭 JSON-RPC 也能使用。设置页可一键关联 `.torrent` 文件与 `magnet:` 协议（`HKCU\Software\Classes`），也可启用登录时以 `--minimized` 静默自启（`HKCU\...\Run`）。
+- **大队列浏览**：即使有 2,000+ 个任务，`uniform_list` 虚拟列表仍可流畅滚动。首次获取快照后，IPC `Tick` 每 250 ms 只推送活跃任务的增量数据。支持 `Ctrl+F` 实时搜索与五种排序方式。
+- **新建任务**：`Ctrl+N` 打开弹窗，`Ctrl+V` 从剪贴板填入网址或磁力链，`Esc` 关闭弹窗。可拖入 `.torrent` 或用文件选择器打开种子，通过原生 Win32 文件夹选择器指定下载目录，按需展开高级选项。
+- **任务详情弹窗**：查看分段进度与各镜像的实时吞吐量，刷新下载链接、调整队列顺序，或在下载中修改单任务限速。
+- **安全删除**：确认弹窗默认保留本地文件，只有勾选后才会一并删除。按住 `Shift` 点击删除（`Shift+Click`）可跳过确认，仅移除记录。
+- **Windows 外观集成**：PE 文件内嵌多分辨率抗锯齿 `.ico` 图标与 `VERSIONINFO` 版本信息。无边框窗口支持跟随系统、深色、浅色三种主题，通过 `ITaskbarList3` 在 Windows 任务栏显示下载进度。
+- **托盘与通知**：托盘实时显示传输速度，子菜单可调节限速或设置完成后操作（退出 / 睡眠 / 关机）。即使界面已关闭，守护进程仍通过 `Shell_NotifyIconW(NIF_INFO)` 发送原生通知。点击操作按 FIFO 顺序处理：完成通知定位文件，远程推送与失败通知唤起主窗口。
 
 ### 3. 按需惰性加载 BitTorrent / 磁力引擎（`librqbit`）
-- **零空载代价**：仅在启动磁力链或 `.torrent` 任务时才惰性初始化 BT 会话，无活跃 BT 任务超过 15 秒后自动停止 DHT/Peer 会话并触发堆紧缩，回归极低后台内存。
-- **完整 BT 体验**：支持 `magnet:?` 磁力链、本地 `.torrent` 种子文件、DHT 分布式网络、暂停/续传/删除、实时 Peers / 做种数 / 上传速率展示、监听端口与上传限速设置，默认下载完成后自动停止做种（可在设置中按需开启持续做种）。
+- **快速恢复与低空闲占用**：按需创建 `librqbit::Session`，轻量级续传数据持久化到磁盘。连续 15 秒没有活跃 BT 任务后自动卸载会话，释放内存。
+- **按文件下载**：新建任务时可预览多文件 `.torrent` 的目录树，勾选需要的文件（`select-file`）。磁力链解析支持 BTv1（`btih`）与 BTv2（`btmh`）。
+- **节点与 Tracker**：支持 DHT 节点发现、一键应用公共 Tracker 预设，或通过 `bt-tracker` 添加自定义列表。可实时查看节点数、做种数和上传速度，设置监听端口与上传限速，随时暂停、续传或移除任务。默认下载完成后停止做种。
 
 ### 4. Aria2 JSON-RPC 2.0 原生兼容（`purrdl-rpc`）
 - 无缝对接 **Aria2 Explorer**、**AriaNg**、油猴脚本等浏览器插件与第三方客户端。
@@ -68,7 +85,7 @@
 ### 5. 跨平台独立命令行下载器 `pdl`（`purrdl-cli`）
 - **零 GUI 依赖、跨平台可用**：独立控制台二进制（Windows `pdl.exe` / Linux `pdl`），体积仅 **7.48 MB**，完美支持终端进度条、管道重定向、退出码与 `--json` 脚本输出。
 - **独立直连 + 断点续传**：`pdl <URL | magnet:? | file.torrent>` 直接调用 `purrdl-core` 前台高速下载，内置独立 `purrdl-cli.redb`（多终端并发自动平滑降级临时库，绝不与托盘守护进程冲突），按 `Ctrl+C` 优雅保存断点、重跑自动续传。
-- **后台守护进程联动**：支持 `-D/--daemon` 自动无锁发现本地 `purrdl.exe` 端口与密钥一键推送后台下载，以及 `pdl status [--watch]`、`pause`、`resume`、`rm`（支持 GID 前缀匹配）、`purge` 队列管理。
+- **后台守护进程联动**：`-D` / `--daemon` 通过 `rpc-endpoint.json` 自动发现托盘守护进程的 RPC 地址与密钥。可用 `pdl status [--watch]`、`info`、`pause`、`resume`、`rm`、`purge` 管理队列，支持 GID 前缀匹配。
 
 ---
 
@@ -94,7 +111,7 @@ flowchart LR
 
     Ext["浏览器插件 / AriaNg"] <-->|"HTTP / WS :6800"| Rpc
     Tray -.->|"按需派生 / 10ms 唤醒"| UI
-    IpcCli <-->|"Bootstrap + 实时快照推送"| IpcSrv
+    IpcCli <-->|"Bootstrap + 250 ms Tick 增量推送"| IpcSrv
 ```
 
 ### Workspace 结构
@@ -119,6 +136,7 @@ PurrDL/
 │       ├── src/ui/           # 无边框标题栏、任务卡片、新建弹窗、懒加载设置页
 │       └── src/win32_window.rs # Win32 显隐、置顶、图标与 .torrent 文件选择器
 ├── docs/preview.png
+├── packaging/                # NSIS 安装程序、Scoop 与 WinGet 清单
 ├── Cargo.toml
 └── rust-toolchain.toml
 ```
@@ -136,14 +154,20 @@ PurrDL/
      -Body '{"jsonrpc":"2.0","id":"1","method":"aria2.addUri","params":[["https://mirrors.tuna.tsinghua.edu.cn/speedtest/100mb.bin"]]}'
    ```
 
-<details>
-<summary>已支持的 23 个 Aria2 JSON-RPC 方法</summary>
+调用 `system.listMethods` 可查看当前实例实际支持的方法。
 
-- 任务控制：`aria2.addUri`（含 `magnet:?`）、`aria2.addTorrent`、`aria2.pause`、`aria2.forcePause`、`aria2.pauseAll`、`aria2.forcePauseAll`、`aria2.unpause`、`aria2.unpauseAll`、`aria2.remove`、`aria2.forceRemove`
-- 状态查询：`aria2.tellStatus`、`aria2.tellActive`、`aria2.tellWaiting`、`aria2.tellStopped`（支持 `keys` 过滤、负数 `offset` 与 BT `infoHash`/`bittorrent`/`uploadSpeed`）、`aria2.getGlobalStat`
-- 历史清理：`aria2.purgeDownloadResult`、`aria2.removeDownloadResult`
-- 配置与元信息：`aria2.getGlobalOption`、`aria2.changeGlobalOption`、`aria2.getVersion`、`aria2.getSessionInfo`
-- 系统批处理：`system.multicall`、`system.listMethods`
+<details>
+<summary>已支持的 35 个 JSON-RPC 方法（不含方法发现）</summary>
+
+- **来源与队列**：`aria2.addUri`（含 `magnet:?`）、`aria2.addTorrent`、`aria2.changeUri`、`aria2.changePosition`
+- **任务控制**：`aria2.pause`、`aria2.forcePause`、`aria2.pauseAll`、`aria2.forcePauseAll`、`aria2.unpause`、`aria2.unpauseAll`、`aria2.remove`、`aria2.forceRemove`
+- **状态查询**：`aria2.tellStatus`、`aria2.tellActive`、`aria2.tellWaiting`、`aria2.tellStopped`、`aria2.getGlobalStat`。`tell*` 方法支持 `keys` 过滤与 BT 字段（`infoHash`、`bittorrent`、`uploadSpeed` 等），分页查询支持负数 `offset`。
+- **AriaNg 任务详情**：`aria2.getFiles`、`aria2.getUris`、`aria2.getServers`、`aria2.getPeers`
+- **任务与全局配置**：`aria2.getOption`、`aria2.changeOption`、`aria2.getGlobalOption`、`aria2.changeGlobalOption`
+- **历史清理**：`aria2.purgeDownloadResult`、`aria2.removeDownloadResult`
+- **版本与会话**：`aria2.getVersion`、`aria2.getSessionInfo`、`aria2.saveSession`、`aria2.shutdown`、`aria2.forceShutdown`
+- **批处理**：`system.multicall`
+- **PurrDL 扩展**：`purrdl.removeTask`（可选同时删除本地文件）、`purrdl.refreshUrl`（替换过期链接并保留进度）
 
 </details>
 
@@ -161,12 +185,33 @@ pdl https://example.com/file.iso -o custom.iso --max-splits 8 --limit 5M -A wget
 pdl https://internal.example/pkg.zip --no-proxy --no-resume
 pdl -i urls.txt -j 4 --rename --json   # urls.txt 支持 aria2 缩进式 dir/out/referer/header 局部选项
 
-# 推送至后台托盘守护进程 & 终端队列管理（自动发现端口与 RPC Secret）
+# $checksum 为发布方提供的文件校验值；种子文件序号从 1 开始
+pdl https://example.com/image.iso --checksum "$checksum"
+pdl .\collection.torrent --select-file "1,3-5" --bt-tracker "https://tracker.example.org/announce"
+
+# 从标准输入流式读取兼容 Scoop 的任务清单（-i -），每个来源的选项在下方缩进填写
+@"
+https://example.com/image.iso
+  checksum=$checksum
+.\collection.torrent
+  select-file=1,3-5
+"@ | pdl -i -
+
+# 推送至托盘守护进程并监视后台队列
 pdl https://example.com/file.iso -D
 pdl status --watch
-pdl pause <gid前缀|all>
-pdl resume <gid前缀|all>
-pdl rm <gid前缀>
+```
+
+用 `pdl status` 查看 GID，可输入完整 GID 或唯一前缀。生成 Shell 补全脚本无需启动守护进程。
+
+```text
+pdl info <gid>                 # 查看任务详情
+pdl pause <gid|all>
+pdl resume <gid|all>
+pdl rm <gid>                   # 仅移除记录，保留本地文件
+pdl rm <gid> -F                # --delete-files：同时删除本地文件
+pdl purge                      # 清空已停止任务的历史记录
+pdl completions <powershell|bash|zsh|fish|elvish>  # 输出补全脚本
 ```
 
 ---
@@ -175,7 +220,7 @@ pdl rm <gid前缀>
 
 ### 环境要求
 - **Rust Nightly**（已通过 [rust-toolchain.toml](rust-toolchain.toml) 自动固定，支持 Rust Edition 2024）
-- **Windows 10 / 11** 与 **Windows SDK**（编译 `gpui-pre-windows` HLSL 着色器所需）
+- 桌面端需要 **Windows 10 / 11** 与 **Windows SDK**（用于编译 `gpui-pre-windows` HLSL 着色器）；Linux 下可用 `cargo build --release -p purrdl-cli` 单独构建 CLI。
 
 ### 常用命令
 
@@ -189,7 +234,7 @@ cargo build --release -p purrdl-gui -p purrdl-cli
 # 严格 Clippy 静态检查
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 运行全部单元与集成测试（27 项）
+# 运行全部单元与集成测试
 cargo test --workspace
 ```
 

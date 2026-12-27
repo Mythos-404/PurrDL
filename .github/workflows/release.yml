@@ -28,7 +28,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
 
@@ -53,13 +53,27 @@ jobs:
             Write-Warning "fxc.exe not found under default Windows Kits path; relying on PATH/registry lookup."
           }
 
+      - name: Ensure NSIS is available and test Windows packaging
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            if (-not (Test-Path -LiteralPath $makensis)) {
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "NSIS installation failed: $LASTEXITCODE" }
+            }
+          }
+          "MAKENSIS=$((Get-Item -LiteralPath $makensis).FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          .\packaging\scripts\test-packaging.ps1
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
       - name: Build release binaries (GUI + CLI)
         run: cargo build --release -p purrdl-gui -p purrdl-cli --locked
 
-      - name: Package portable archive and checksums
+      - name: Package portable archive, NSIS installer and release manifests
         shell: pwsh
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -72,30 +86,44 @@ jobs:
           } else {
             "dev-$($env:GITHUB_SHA.Substring(0, 7))"
           }
+          if ($tag -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._+-]*$') { throw "Invalid release tag" }
+          $verClean = $tag -creplace '^v', ''
           $target = "x86_64-pc-windows-msvc"
           $bundleName = "purrdl-$tag-$target"
-          $stageDir = Join-Path "dist" $bundleName
-          $zipPath = Join-Path "dist" "$bundleName.zip"
-          $checksumPath = Join-Path "dist" "SHA256SUMS.txt"
+          $stageDir = Join-Path $PWD "dist/$bundleName"
+          $zipPath = "dist/$bundleName.zip"
+          $setupPath = "dist/$bundleName-setup.exe"
+          $checksumPath = "dist/SHA256SUMS.txt"
 
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item -Path "target\release\purrdl.exe", "target\release\pdl.exe" -Destination $stageDir
           Copy-Item -Path "README.md", "README.en.md", "LICENSE" -Destination $stageDir
 
           Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+          # makensis changes to the script directory, so pass absolute paths.
+          & $env:MAKENSIS "/DVERSION=$verClean" "/DDIST_DIR=$stageDir" "/DOUT_FILE=$(Join-Path $PWD $setupPath)" packaging\windows\installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
 
           $guiHash = (Get-FileHash -Path "target\release\purrdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $cliHash = (Get-FileHash -Path "target\release\pdl.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
           @(
             "$zipHash  $bundleName.zip"
+            "$setupHash  $bundleName-setup.exe"
             "$guiHash  purrdl.exe"
             "$cliHash  pdl.exe"
           ) | Set-Content -Path $checksumPath -Encoding ascii
 
+          if ($tag.StartsWith('v')) {
+            .\packaging\scripts\stamp-manifests.ps1 -Version $verClean -Repo $env:GITHUB_REPOSITORY `
+              -ZipSha256 $zipHash -SetupSha256 $setupHash -OutDir 'dist/manifests'
+          }
+
           $guiMb = [math]::Round((Get-Item "target\release\purrdl.exe").Length / 1MB, 2)
           $cliMb = [math]::Round((Get-Item "target\release\pdl.exe").Length / 1MB, 2)
           $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          $setupMb = [math]::Round((Get-Item $setupPath).Length / 1MB, 2)
 
           @(
             "### PurrDL Windows Release Artifacts (``$tag``)"
@@ -105,34 +133,40 @@ jobs:
             "| ``purrdl.exe`` | $guiMb MB | ``$guiHash`` |"
             "| ``pdl.exe`` | $cliMb MB | ``$cliHash`` |"
             "| ``$bundleName.zip`` | $zipMb MB | ``$zipHash`` |"
+            "| ``$bundleName-setup.exe`` | $setupMb MB | ``$setupHash`` |"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SETUP_PATH=$setupPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CHECKSUM_PATH=$checksumPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $isPrerelease = ($tag -match '-(alpha|beta|rc)')
           "IS_PRERELEASE=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Upload workflow artifact (manual dispatch)
-        if: ${{ inputs.tag == '' && !startsWith(github.ref, 'refs/tags/v') }}
-        uses: actions/upload-artifact@v4
+      - name: Upload Windows workflow artifacts
+        uses: actions/upload-artifact@v6
         with:
           name: purrdl-windows-x64
           path: |
             ${{ env.ZIP_PATH }}
+            ${{ env.SETUP_PATH }}
             ${{ env.CHECKSUM_PATH }}
+            dist/manifests/
+          if-no-files-found: error
           retention-days: 14
 
       - name: Publish Windows assets to GitHub Release
         if: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: PurrDL ${{ env.RELEASE_TAG }}
           prerelease: ${{ env.IS_PRERELEASE == 'true' }}
           generate_release_notes: ${{ inputs.tag == '' }}
+          fail_on_unmatched_files: true
           files: |
             ${{ env.ZIP_PATH }}
+            ${{ env.SETUP_PATH }}
             ${{ env.CHECKSUM_PATH }}
 
   release-linux-cli:
@@ -140,7 +174,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
 
@@ -196,7 +230,7 @@ jobs:
 
       - name: Upload workflow artifact (manual dispatch)
         if: ${{ inputs.tag == '' && !startsWith(github.ref, 'refs/tags/v') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: pdl-linux-x64
           path: |
@@ -206,7 +240,7 @@ jobs:
 
       - name: Publish Linux CLI assets to GitHub Release
         if: ${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: PurrDL ${{ env.RELEASE_TAG }}
