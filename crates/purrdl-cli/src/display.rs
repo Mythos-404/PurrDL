@@ -398,6 +398,9 @@ fn format_duration_short(elapsed: Duration) -> String {
 }
 
 fn format_live_detail(task: &TaskSnapshot) -> String {
+    if task.verifying {
+        return "校验哈希中...".into();
+    }
     match task.status {
         TaskStatus::Waiting => "等待调度...".to_string(),
         TaskStatus::Paused => "已暂停".to_string(),
@@ -512,6 +515,22 @@ fn marquee_label(text: &str, max_cols: usize, elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_replaces_transfer_details_in_the_progress_bar() {
+        let mut task: TaskSnapshot = serde_json::from_value(json!({
+            "id": "0123456789abcdef", "urls": [], "dir": ".", "filename": "test.bin",
+            "target_path": "test.bin", "status": "active", "total_length": 42,
+            "completed_length": 42, "download_speed": 0, "connections": 0,
+            "progress": 1.0, "supports_range": true, "segments": [], "verifying": true,
+            "created_at_ms": 0, "updated_at_ms": 0
+        }))
+        .unwrap();
+        for kind in [TaskKind::Http, TaskKind::BitTorrent] {
+            task.kind = kind;
+            assert_eq!(format_live_detail(&task), "校验哈希中...");
+        }
+    }
 
     #[test]
     fn marquee_keeps_short_names_static_and_scrolls_long_names_with_fixed_width() {

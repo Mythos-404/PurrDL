@@ -2,6 +2,7 @@ mod cli;
 mod direct;
 mod display;
 mod input_file;
+mod local_files;
 mod rpc_client;
 mod status_table;
 
@@ -21,6 +22,10 @@ fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+    if cli.command.is_some() && cli.download.is_some() {
+        eprintln!("错误: 下载目标和下载选项不能与子命令同时使用");
+        return ExitCode::from(2);
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -35,54 +40,49 @@ fn main() -> ExitCode {
         }
     };
 
-    rt.block_on(async move {
-        if let Some(cmd) = cli.command {
-            let client = match RpcClient::resolve(cli.rpc_url.as_deref(), cli.rpc_secret.as_deref())
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!("错误: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            return match cmd {
-                Command::Status { watch } => client.show_status(watch, cli.json).await,
-                Command::Pause { target } => client.pause(&target, cli.json, cli.quiet).await,
-                Command::Resume { target } => client.resume(&target, cli.json, cli.quiet).await,
-                Command::Rm { gid } => client.remove(&gid, cli.json, cli.quiet).await,
-                Command::Purge => client.purge(cli.json, cli.quiet).await,
-            };
+    match rt.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            ExitCode::FAILURE
         }
+    }
+}
 
-        let targets =
-            match resolve_targets(&cli.download.targets, cli.download.input_file.as_deref()) {
-                Ok(t) => t,
-                Err(err) => {
-                    eprintln!("错误: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+async fn run(cli: Cli) -> Result<ExitCode, String> {
+    let client = || RpcClient::resolve(cli.rpc_url.as_deref(), cli.rpc_secret.as_deref());
+    if let Some(cmd) = cli.command {
+        return Ok(match cmd {
+            Command::Completions { shell } => {
+                clap_complete::generate(shell, &mut Cli::command(), "pdl", &mut std::io::stdout());
+                ExitCode::SUCCESS
+            }
+            Command::Info { gid } => client()?.show_info(&gid, cli.json).await,
+            Command::Status { watch } => client()?.show_status(watch, cli.json).await,
+            Command::Pause { target } => client()?.pause(&target, cli.json, cli.quiet).await,
+            Command::Resume { target } => client()?.resume(&target, cli.json, cli.quiet).await,
+            Command::Rm { gid, delete_files } => {
+                client()?
+                    .remove(&gid, delete_files, cli.json, cli.quiet)
+                    .await
+            }
+            Command::Purge => client()?.purge(cli.json, cli.quiet).await,
+        });
+    }
 
-        if targets.is_empty() {
-            let _ = Cli::command().print_help();
-            eprintln!();
-            return ExitCode::from(2);
-        }
+    let args = cli.download.unwrap_or_default();
+    let targets = resolve_targets(&args.targets, args.input_file.as_deref())?;
+    if targets.is_empty() {
+        let _ = Cli::command().print_help();
+        eprintln!();
+        return Ok(ExitCode::from(2));
+    }
 
-        if cli.download.daemon {
-            let client = match RpcClient::resolve(cli.rpc_url.as_deref(), cli.rpc_secret.as_deref())
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!("错误: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            client
-                .push_targets(targets, &cli.download, cli.json, cli.quiet)
-                .await
-        } else {
-            direct::run_direct(targets, &cli.download, cli.json, cli.quiet).await
-        }
+    Ok(if args.daemon {
+        client()?
+            .push_targets(targets, &args, cli.json, cli.quiet)
+            .await
+    } else {
+        direct::run_direct(targets, &args, cli.json, cli.quiet).await
     })
 }

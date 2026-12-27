@@ -1,11 +1,12 @@
 use crate::cli::DownloadArgs;
 use crate::display::DirectProgressUI;
-use crate::input_file::{DownloadTarget, TargetSpec, parse_headers};
+use crate::input_file::{DownloadTarget, TargetSpec};
 use purrdl_core::{
-    AppConfig, EngineEvent, EngineHandle, FileConflictPolicy, TaskId, TaskKind, TaskOptions,
-    TaskSnapshot, TaskStatus, WorkerTuning,
+    AppConfig, CancelReason, EngineEvent, EngineHandle, EngineSnapshot, EngineTick,
+    FileConflictPolicy, TaskId, TaskKind, TaskOptionPatch, TaskOptions, TaskSnapshot, TaskStatus,
+    WorkerTuning, verify_file_checksum,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -13,24 +14,37 @@ use std::time::{Duration, Instant};
 const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
 
 struct RetryItem {
-    spec: TargetSpec,
+    target: DownloadTarget,
     opts: TaskOptions,
     attempt: u64,
 }
 
+impl RetryItem {
+    fn enqueue(&self, engine: &EngineHandle) -> Result<TaskId, String> {
+        match &self.target {
+            DownloadTarget::Uri(url) => engine.add_uri(vec![url.clone()], self.opts.clone()),
+            DownloadTarget::TorrentFile(path) => {
+                let bytes = std::fs::read(path).map_err(|err| format!("读取文件失败: {err}"))?;
+                if bytes.len() > MAX_TORRENT_BYTES {
+                    return Err("种子文件超过 16 MiB 限制".into());
+                }
+                engine.add_torrent(bytes, self.opts.clone())
+            }
+        }
+        .map_err(|err| err.to_string())
+    }
+}
+
 pub async fn run_direct(
-    targets: Vec<TargetSpec>,
+    mut targets: Vec<TargetSpec>,
     args: &DownloadArgs,
     json_mode: bool,
     quiet: bool,
 ) -> ExitCode {
-    let base_headers = match parse_headers(&args.headers, args.cookie.as_deref()) {
-        Ok(h) => h,
-        Err(err) => {
-            eprintln!("错误: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    if let Err(err) = args.prepare_targets(&mut targets) {
+        eprintln!("错误: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let mut tuning = WorkerTuning::default();
     if let Some(secs) = args.timeout {
@@ -76,10 +90,7 @@ pub async fn run_direct(
         }
     }
 
-    let multi_target = targets.len() > 1;
-    let mut tracked_ids: HashSet<TaskId> = HashSet::new();
-    let mut task_names: HashMap<TaskId, String> = HashMap::new();
-    let mut retry_specs: HashMap<TaskId, RetryItem> = HashMap::new();
+    let mut pending = HashMap::new();
     let mut failed_count = 0usize;
 
     for spec in targets {
@@ -99,11 +110,8 @@ pub async fn run_direct(
             None => default_dir.clone(),
         };
 
-        let out_name = spec
-            .out
-            .clone()
-            .or_else(|| (!multi_target).then(|| args.out.clone()).flatten());
-        let opts = build_task_options(&spec, &task_dir, &out_name, &base_headers, args);
+        let out_name = &spec.out;
+        let mut opts = build_task_options(&spec, &task_dir, args);
 
         if let DownloadTarget::Uri(ref url) = spec.target
             && let Some(resumable) = existing_tasks.iter().find(|t| {
@@ -116,18 +124,34 @@ pub async fn run_direct(
             if args.no_resume || conflict_policy == FileConflictPolicy::Overwrite {
                 let _ = engine.remove(&resumable.id, true);
             } else {
-                if let Err(err) = engine.unpause(&resumable.id) {
+                // Apply newly supplied integrity/selection options before the worker starts.
+                // Keep checkpoint defaults for retries when this invocation omitted them.
+                let patch = TaskOptionPatch {
+                    checksum: opts.checksum.clone().map(Some),
+                    selected_files: opts.selected_files.clone().map(Some),
+                    max_retries: Some(0),
+                    ..Default::default()
+                };
+                opts.checksum = opts.checksum.or_else(|| resumable.options.checksum.clone());
+                opts.selected_files = opts
+                    .selected_files
+                    .or_else(|| resumable.options.selected_files.clone());
+                if opts.bt_trackers.is_empty() {
+                    opts.bt_trackers.clone_from(&resumable.options.bt_trackers);
+                }
+                if let Err(err) = engine
+                    .update_task_options(&resumable.id, patch)
+                    .and_then(|()| engine.unpause(&resumable.id))
+                {
                     ui.finish_error(&resumable.id, &resumable.filename, &err.to_string());
                     failed_count += 1;
                 } else {
                     ui.log_resume(&resumable.filename);
                     ui.register_task(&resumable.id, &resumable.filename);
-                    tracked_ids.insert(resumable.id.clone());
-                    task_names.insert(resumable.id.clone(), resumable.filename.clone());
-                    retry_specs.insert(
+                    pending.insert(
                         resumable.id.clone(),
                         RetryItem {
-                            spec,
+                            target: spec.target,
                             opts,
                             attempt: 0,
                         },
@@ -138,25 +162,20 @@ pub async fn run_direct(
         }
 
         if args.no_resume
-            && let Some(ref out) = out_name
+            && let Some(out) = out_name
         {
             let _ = std::fs::remove_file(task_dir.join(format!("{out}.purrdl")));
         }
 
-        enqueue_target(
-            &engine,
-            &mut ui,
-            spec,
+        let item = RetryItem {
+            target: spec.target,
             opts,
-            0,
-            &mut tracked_ids,
-            &mut task_names,
-            &mut retry_specs,
-            &mut failed_count,
-        );
+            attempt: 0,
+        };
+        enqueue_target(&engine, &mut ui, item, &mut pending, &mut failed_count);
     }
 
-    if tracked_ids.is_empty() {
+    if pending.is_empty() {
         cleanup_engine(engine, temp_db_to_clean);
         return if failed_count > 0 {
             ExitCode::FAILURE
@@ -168,106 +187,61 @@ pub async fn run_direct(
     let started_at = Instant::now();
     let mut completed_count = 0usize;
     let mut skipped_count = 0usize;
-    let mut pending = tracked_ids;
     let mut interrupted = false;
     let (retry_tx, mut retry_rx) = tokio::sync::mpsc::unbounded_channel::<RetryItem>();
     let mut scheduled_retries = 0usize;
+    let mut checks = tokio::task::JoinSet::new();
+    let (cancel_checks, check_cancelled) = tokio::sync::watch::channel(CancelReason::None);
 
     loop {
         if pending.is_empty() && scheduled_retries == 0 {
             break;
         }
 
-        tokio::select! {
+        let event = tokio::select! {
             ev = events_rx.recv() => {
-                match ev {
-                    Ok(EngineEvent::Snapshot(snap)) => {
-                        for task in &snap.tasks {
-                            if pending.contains(&task.id) {
-                                task_names.insert(task.id.clone(), task.filename.clone());
-                                ui.update_task(task);
-                            }
+                let Ok(event) = ev else { break };
+                // Only skipped files bypass the core's pre-finalization check. Verify those
+                // with the same streaming implementation without blocking other tasks.
+                if let EngineEvent::TaskSkipped { id, path, .. } = &event
+                    && let Some(expected) = pending.get(id).and_then(|item| item.opts.checksum.clone())
+                {
+                    let id = id.clone();
+                    let path = path.clone();
+                    let cancelled = check_cancelled.clone();
+                    checks.spawn(async move {
+                        match verify_file_checksum(&path, &expected, &cancelled).await {
+                            Ok(()) => event,
+                            Err(err) => EngineEvent::TaskError {
+                                id,
+                                message: format!("{} 校验失败: {err}", expected.algo),
+                            },
                         }
-                    }
-                    Ok(EngineEvent::TaskCompleted { id, path, filename }) => {
-                        if pending.remove(&id) {
-                            retry_specs.remove(&id);
-                            let total = engine
-                                .get_task(&id)
-                                .and_then(|t| t.total_length)
-                                .or_else(|| std::fs::metadata(&path).ok().map(|m| m.len()))
-                                .unwrap_or(0);
-                            ui.finish_completed(&id, &filename, &path, total);
-                            let _ = engine.remove(&id, false);
-                            completed_count += 1;
-                        }
-                    }
-                    Ok(EngineEvent::TaskSkipped { id, path, filename, total_length }) => {
-                        if pending.remove(&id) {
-                            retry_specs.remove(&id);
-                            ui.finish_skipped(&id, &filename, &path, total_length);
-                            let _ = engine.remove(&id, false);
-                            skipped_count += 1;
-                        }
-                    }
-                    Ok(EngineEvent::TaskError { id, message }) => {
-                        if pending.remove(&id) {
-                            let name = task_names
-                                .get(&id)
-                                .cloned()
-                                .unwrap_or_else(|| id.to_string());
-                            let _ = engine.remove(&id, false);
-                            if let Some(mut item) = retry_specs.remove(&id)
-                                && item.attempt < args.retries
-                            {
-                                item.attempt += 1;
-                                ui.log_retry(
-                                    &id,
-                                    &name,
-                                    item.attempt,
-                                    args.retries,
-                                    args.retry_wait,
-                                    &message,
-                                );
-                                scheduled_retries += 1;
-                                let tx = retry_tx.clone();
-                                let wait = Duration::from_secs(args.retry_wait);
-                                tokio::spawn(async move {
-                                    if !wait.is_zero() {
-                                        tokio::time::sleep(wait).await;
-                                    }
-                                    let _ = tx.send(item);
-                                });
-                            } else {
-                                ui.finish_error(&id, &name, &message);
-                                failed_count += 1;
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    });
+                    continue;
                 }
+                event
             }
+            Some(checked) = checks.join_next() => match checked {
+                Ok(event) => event,
+                Err(err) => {
+                    eprintln!("错误: 校验线程异常: {err}");
+                    failed_count += 1;
+                    break;
+                }
+            },
             Some(item) = retry_rx.recv() => {
                 scheduled_retries = scheduled_retries.saturating_sub(1);
-                enqueue_target(
-                    &engine,
-                    &mut ui,
-                    item.spec,
-                    item.opts,
-                    item.attempt,
-                    &mut pending,
-                    &mut task_names,
-                    &mut retry_specs,
-                    &mut failed_count,
-                );
+                enqueue_target(&engine, &mut ui, item, &mut pending, &mut failed_count);
+                continue;
             }
             _ = tokio::signal::ctrl_c() => {
                 interrupted = true;
+                let _ = cancel_checks.send(CancelReason::Shutdown);
                 let _ = engine.pause_all();
                 let deadline = Instant::now() + Duration::from_millis(1500);
                 while Instant::now() < deadline {
-                    let any_active = pending.iter().any(|id| {
+                    let any_active = pending.keys().any(|id| {
                         engine
                             .get_task(id)
                             .is_some_and(|t| t.status == TaskStatus::Active)
@@ -280,6 +254,92 @@ pub async fn run_direct(
                 ui.finish_interrupted();
                 break;
             }
+        };
+
+        match event {
+            EngineEvent::Snapshot(EngineSnapshot { tasks, .. })
+            | EngineEvent::Tick(EngineTick {
+                updated_tasks: tasks,
+                ..
+            }) => {
+                for task in &tasks {
+                    if pending.contains_key(&task.id) {
+                        ui.update_task(task);
+                    }
+                }
+            }
+            EngineEvent::TaskCompleted { id, path, filename } if pending.remove(&id).is_some() => {
+                let task = engine.get_task(&id);
+                if task.as_ref().is_some_and(|t| {
+                    t.options.checksum.is_some() && t.checksum_verified != Some(true)
+                }) {
+                    ui.finish_error(&id, &filename, "仅支持单个文件的哈希校验");
+                    let _ = engine.remove(&id, false);
+                    failed_count += 1;
+                    continue;
+                }
+                let total = task
+                    .and_then(|t| t.total_length)
+                    .or_else(|| std::fs::metadata(&path).ok().map(|m| m.len()))
+                    .unwrap_or(0);
+                ui.finish_completed(&id, &filename, &path, total);
+                let _ = engine.remove(&id, false);
+                completed_count += 1;
+            }
+            EngineEvent::TaskSkipped {
+                id,
+                path,
+                filename,
+                total_length,
+            } if pending.remove(&id).is_some() => {
+                ui.finish_skipped(&id, &filename, &path, total_length);
+                let _ = engine.remove(&id, false);
+                skipped_count += 1;
+            }
+            EngineEvent::TaskError { id, message } => {
+                let Some(mut item) = pending.remove(&id) else {
+                    continue;
+                };
+                let task = engine.get_task(&id);
+                let name = task
+                    .as_ref()
+                    .map(|t| t.filename.as_str())
+                    .unwrap_or(id.as_str());
+                let message = if task
+                    .as_ref()
+                    .is_some_and(|t| t.checksum_verified == Some(false))
+                    && let Some(spec) = &item.opts.checksum
+                {
+                    format!("{} 校验失败: {message}", spec.algo)
+                } else {
+                    message
+                };
+                let _ = engine.remove(&id, false);
+                if item.attempt < args.retries {
+                    item.attempt += 1;
+                    ui.log_retry(
+                        &id,
+                        name,
+                        item.attempt,
+                        args.retries,
+                        args.retry_wait,
+                        &message,
+                    );
+                    scheduled_retries += 1;
+                    let tx = retry_tx.clone();
+                    let wait = Duration::from_secs(args.retry_wait);
+                    tokio::spawn(async move {
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                        let _ = tx.send(item);
+                    });
+                } else {
+                    ui.finish_error(&id, name, &message);
+                    failed_count += 1;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -309,6 +369,8 @@ fn apply_engine_config(
     let mut cfg = engine.get_config();
     cfg.download_dir = save_dir.to_path_buf();
     cfg.max_concurrent_downloads = args.max_concurrent as usize;
+    // The CLI owns retry timing and emits a retry event for each attempt.
+    cfg.max_retries = 0;
     cfg.file_conflict_policy = args.conflict_policy();
     if let Some(splits) = args.splits {
         cfg.default_splits = splits as usize;
@@ -345,17 +407,7 @@ fn apply_engine_config(
     engine.update_config(cfg).map_err(|e| e.to_string())
 }
 
-fn build_task_options(
-    spec: &TargetSpec,
-    task_dir: &Path,
-    out_name: &Option<String>,
-    base_headers: &BTreeMap<String, String>,
-    args: &DownloadArgs,
-) -> TaskOptions {
-    let mut headers = base_headers.clone();
-    for (k, v) in &spec.headers {
-        headers.insert(k.clone(), v.clone());
-    }
+fn build_task_options(spec: &TargetSpec, task_dir: &Path, args: &DownloadArgs) -> TaskOptions {
     let effective_splits = spec.splits.or(args.splits);
     let heuristic_override = if effective_splits.is_some() || args.no_heuristic {
         Some(false)
@@ -364,10 +416,10 @@ fn build_task_options(
     };
     TaskOptions {
         dir: Some(task_dir.to_path_buf()),
-        out: out_name.clone(),
+        out: spec.out.clone(),
         splits: effective_splits.map(|s| s as usize),
         heuristic_override,
-        headers,
+        headers: spec.headers.clone(),
         referer: spec.referer.clone().or_else(|| args.referer.clone()),
         user_agent: spec.user_agent.clone().or_else(|| args.user_agent.clone()),
         proxy: if args.no_proxy {
@@ -376,93 +428,39 @@ fn build_task_options(
             args.proxy.clone()
         },
         no_proxy: args.no_proxy,
-        max_download_limit: args.limit,
+        max_download_limit: spec.max_download_limit.or(args.limit),
         conflict_policy: Some(args.conflict_policy()),
-        pause_on_add: false,
+        checksum: spec.checksum.clone(),
+        selected_files: spec.select_files.clone(),
+        bt_trackers: spec.bt_trackers.clone(),
+        ..Default::default()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn enqueue_target(
     engine: &EngineHandle,
     ui: &mut DirectProgressUI,
-    spec: TargetSpec,
-    opts: TaskOptions,
-    attempt: u64,
-    tracked_ids: &mut HashSet<TaskId>,
-    task_names: &mut HashMap<TaskId, String>,
-    retry_specs: &mut HashMap<TaskId, RetryItem>,
+    item: RetryItem,
+    pending: &mut HashMap<TaskId, RetryItem>,
     failed_count: &mut usize,
 ) {
-    match &spec.target {
-        DownloadTarget::Uri(url) => match engine.add_uri(vec![url.clone()], opts.clone()) {
-            Ok(id) => {
-                let name = engine
-                    .get_task(&id)
-                    .map(|t| t.filename)
-                    .unwrap_or_else(|| url.clone());
-                ui.register_task(&id, &name);
-                tracked_ids.insert(id.clone());
-                task_names.insert(id.clone(), name);
-                retry_specs.insert(
-                    id,
-                    RetryItem {
-                        spec,
-                        opts,
-                        attempt,
-                    },
-                );
-            }
-            Err(err) => {
-                ui.finish_error(&TaskId::from("add-error"), url, &err.to_string());
-                *failed_count += 1;
-            }
-        },
-        DownloadTarget::TorrentFile(path) => match std::fs::read(path) {
-            Ok(bytes) if bytes.len() > MAX_TORRENT_BYTES => {
-                ui.finish_error(
-                    &TaskId::from("torrent-error"),
-                    &path.display().to_string(),
-                    "种子文件超过 16 MiB 限制",
-                );
-                *failed_count += 1;
-            }
-            Ok(bytes) => match engine.add_torrent(bytes, opts.clone()) {
-                Ok(id) => {
-                    let name = engine
-                        .get_task(&id)
-                        .map(|t| t.filename)
-                        .unwrap_or_else(|| path.display().to_string());
-                    ui.register_task(&id, &name);
-                    tracked_ids.insert(id.clone());
-                    task_names.insert(id.clone(), name);
-                    retry_specs.insert(
-                        id,
-                        RetryItem {
-                            spec,
-                            opts,
-                            attempt,
-                        },
-                    );
-                }
-                Err(err) => {
-                    ui.finish_error(
-                        &TaskId::from("torrent-error"),
-                        &path.display().to_string(),
-                        &err.to_string(),
-                    );
-                    *failed_count += 1;
-                }
-            },
-            Err(err) => {
-                ui.finish_error(
-                    &TaskId::from("torrent-error"),
-                    &path.display().to_string(),
-                    &format!("读取文件失败: {err}"),
-                );
-                *failed_count += 1;
-            }
-        },
+    match item.enqueue(engine) {
+        Ok(id) => {
+            let name = engine
+                .get_task(&id)
+                .map(|t| t.filename)
+                .unwrap_or_else(|| target_label(&item.target));
+            ui.register_task(&id, &name);
+            pending.insert(id, item);
+        }
+        Err(err) => {
+            let error_id = match &item.target {
+                DownloadTarget::Uri(_) => "add-error",
+                DownloadTarget::TorrentFile(_) => "torrent-error",
+            };
+            ui.finish_error(&TaskId::from(error_id), &target_label(&item.target), &err);
+            *failed_count += 1;
+        }
     }
 }
 
@@ -528,5 +526,59 @@ fn cleanup_engine(engine: EngineHandle, temp_db: Option<PathBuf>) {
     drop(engine);
     if let Some(path) = temp_db {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_target_limit_can_override_or_disable_the_default() {
+        let args = DownloadArgs {
+            limit: Some(4096),
+            ..Default::default()
+        };
+        let mut spec = TargetSpec::from_target(DownloadTarget::Uri("https://example.com".into()));
+        for (limit, expected) in [(None, 4096), (Some(123), 123), (Some(0), 0)] {
+            spec.max_download_limit = limit;
+            assert_eq!(
+                build_task_options(&spec, Path::new("."), &args).max_download_limit,
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn native_options_keep_one_based_selection_for_magnets_and_local_torrents() {
+        let args = DownloadArgs {
+            checksum: Some("a".repeat(64)),
+            select_file: Some("1,3-4".into()),
+            bt_trackers: vec!["udp://one,udp://two".into()],
+            ..Default::default()
+        };
+        for target in [
+            DownloadTarget::Uri(
+                "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&tr=udp://original"
+                    .into(),
+            ),
+            DownloadTarget::TorrentFile("sample.torrent".into()),
+        ] {
+            let mut spec = TargetSpec::from_target(target.clone());
+            spec.bt_trackers.push("https://three/announce".into());
+            args.prepare_targets(std::slice::from_mut(&mut spec))
+                .unwrap();
+            let opts = build_task_options(&spec, Path::new("."), &args);
+            assert_eq!(spec.target, target);
+            assert_eq!(opts.selected_files, Some(vec![1, 3, 4]));
+            assert_eq!(
+                opts.bt_trackers,
+                ["udp://one", "udp://two", "https://three/announce"]
+            );
+            assert_eq!(
+                opts.checksum.unwrap().to_aria2_string(),
+                format!("sha-256={}", "a".repeat(64))
+            );
+        }
     }
 }

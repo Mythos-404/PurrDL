@@ -1,6 +1,7 @@
 use crate::cli::DownloadArgs;
-use crate::input_file::{DownloadTarget, TargetSpec, parse_headers};
-use crate::status_table::print_daemon_status;
+use crate::input_file::{DownloadTarget, TargetSpec};
+use crate::local_files::{delete_local_files, local_download_paths};
+use crate::status_table::{print_daemon_status, print_task_info};
 use base64::Engine as _;
 use console::style;
 use purrdl_core::{FileConflictPolicy, RpcEndpointInfo};
@@ -46,6 +47,7 @@ impl RpcClient {
 
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
@@ -61,6 +63,13 @@ impl RpcClient {
     }
 
     async fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, String> {
+        self.try_call(method, params)
+            .await?
+            .ok_or_else(|| format!("RPC 返回错误: Method not found: {method}"))
+    }
+
+    // Only method-not-found permits falling back from a destructive RPC extension.
+    async fn try_call(&self, method: &str, params: Vec<Value>) -> Result<Option<Value>, String> {
         let payload = json!({
             "jsonrpc": "2.0",
             "id": "pdl",
@@ -93,7 +102,7 @@ impl RpcClient {
             .text()
             .await
             .map_err(|e| format!("读取 RPC 响应失败: {e}"))?;
-        let body: Value =
+        let mut body: Value =
             serde_json::from_str(&body_text).map_err(|e| format!("解析 RPC 响应失败: {e}"))?;
 
         if let Some(err) = body.get("error") {
@@ -104,28 +113,33 @@ impl RpcClient {
                         .into(),
                 );
             }
+            let kind = msg.split(':').next().unwrap_or_default().trim();
+            if err["code"].as_i64() == Some(-32601)
+                || kind.eq_ignore_ascii_case("Method not found")
+                || kind.eq_ignore_ascii_case("No such method")
+            {
+                return Ok(None);
+            }
             return Err(format!("RPC 返回错误: {msg}"));
         }
 
-        Ok(body["result"].clone())
+        if body["result"].is_null() {
+            return Err(format!("RPC 响应缺少 {method} 的结果"));
+        }
+        Ok(Some(body["result"].take()))
     }
 
     pub async fn push_targets(
         &self,
-        targets: Vec<TargetSpec>,
+        mut targets: Vec<TargetSpec>,
         args: &DownloadArgs,
         json_mode: bool,
         quiet: bool,
     ) -> ExitCode {
-        let base_headers = match parse_headers(&args.headers, args.cookie.as_deref()) {
-            Ok(h) => h,
-            Err(err) => {
-                eprintln!("错误: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-        let multi = targets.len() > 1;
+        if let Err(err) = args.prepare_targets(&mut targets) {
+            eprintln!("错误: {err}");
+            return ExitCode::FAILURE;
+        }
         let mut pushed = Vec::new();
         let mut failed = 0usize;
 
@@ -134,17 +148,27 @@ impl RpcClient {
             if let Some(dir) = spec.dir.as_ref().or(args.dir.as_ref()) {
                 opts.insert("dir".into(), json!(dir.to_string_lossy()));
             }
-            if let Some(out) = spec
-                .out
-                .as_ref()
-                .or_else(|| (!multi).then_some(args.out.as_ref()).flatten())
-            {
+            if let Some(out) = &spec.out {
                 opts.insert("out".into(), json!(out));
             }
             if let Some(splits) = spec.splits.or(args.splits) {
                 opts.insert("split".into(), json!(splits.to_string()));
             }
-            if let Some(limit) = args.limit {
+            if let Some(checksum) = &spec.checksum {
+                opts.insert("checksum".into(), json!(checksum.to_aria2_string()));
+            }
+            if let Some(indices) = &spec.select_files {
+                let selection = indices
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                opts.insert("select-file".into(), json!(selection));
+            }
+            if !spec.bt_trackers.is_empty() {
+                opts.insert("bt-tracker".into(), json!(spec.bt_trackers.join(",")));
+            }
+            if let Some(limit) = spec.max_download_limit.or(args.limit) {
                 opts.insert("max-download-limit".into(), json!(limit.to_string()));
             }
             if let Some(referer) = spec.referer.as_ref().or(args.referer.as_ref()) {
@@ -158,12 +182,9 @@ impl RpcClient {
             {
                 opts.insert("all-proxy".into(), json!(proxy));
             }
-            let mut merged_headers = base_headers.clone();
-            for (k, v) in &spec.headers {
-                merged_headers.insert(k.clone(), v.clone());
-            }
-            if !merged_headers.is_empty() {
-                let header_lines: Vec<String> = merged_headers
+            if !spec.headers.is_empty() {
+                let header_lines: Vec<String> = spec
+                    .headers
                     .iter()
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
@@ -253,9 +274,33 @@ impl RpcClient {
         }
     }
 
+    pub async fn show_info(&self, gid_prefix: &str, json_mode: bool) -> ExitCode {
+        match self.fetch_task_info(gid_prefix).await {
+            Ok((status, servers, peers)) => {
+                print_task_info(&status, &servers, &peers, json_mode);
+                ExitCode::SUCCESS
+            }
+            Err(err) => report_error(&err, json_mode),
+        }
+    }
+
+    async fn fetch_task_info(&self, prefix: &str) -> Result<(Value, Value, Value), String> {
+        let gid = self.resolve_gid(prefix).await?;
+        let status = self.call("aria2.tellStatus", vec![json!(gid)]).await?;
+        let (servers, peers) = tokio::join!(
+            self.call("aria2.getServers", vec![json!(gid)]),
+            self.call("aria2.getPeers", vec![json!(gid)]),
+        );
+        Ok((
+            status,
+            servers.unwrap_or_else(|_| json!([])),
+            peers.unwrap_or_else(|_| json!([])),
+        ))
+    }
+
     pub async fn show_status(&self, watch: bool, json_mode: bool) -> ExitCode {
         loop {
-            match self.fetch_status_snapshot().await {
+            match self.fetch_status_snapshot(false).await {
                 Ok((stats, active, waiting, stopped)) => {
                     if watch && !json_mode {
                         print!("\x1b[2J\x1b[H");
@@ -281,12 +326,26 @@ impl RpcClient {
 
     async fn fetch_status_snapshot(
         &self,
+        gids_only: bool,
     ) -> Result<(Value, Vec<Value>, Vec<Value>, Vec<Value>), String> {
+        // Never resolve a destructive prefix from the truncated display pages. Ask for
+        // just the GIDs when checking uniqueness across all queues.
+        let list_params = |display_limit: Option<i32>| {
+            let mut params = Vec::new();
+            if let Some(limit) = display_limit {
+                params.push(json!(0));
+                params.push(json!(if gids_only { i32::MAX } else { limit }));
+            }
+            if gids_only {
+                params.push(json!(["gid"]));
+            }
+            self.with_token(params)
+        };
         let calls = vec![
             json!({ "methodName": "aria2.getGlobalStat", "params": self.with_token(vec![]) }),
-            json!({ "methodName": "aria2.tellActive", "params": self.with_token(vec![]) }),
-            json!({ "methodName": "aria2.tellWaiting", "params": self.with_token(vec![json!(0), json!(100)]) }),
-            json!({ "methodName": "aria2.tellStopped", "params": self.with_token(vec![json!(0), json!(20)]) }),
+            json!({ "methodName": "aria2.tellActive", "params": list_params(None) }),
+            json!({ "methodName": "aria2.tellWaiting", "params": list_params(Some(100)) }),
+            json!({ "methodName": "aria2.tellStopped", "params": list_params(Some(20)) }),
         ];
         let res = self
             .call("system.multicall", vec![Value::Array(calls)])
@@ -325,17 +384,23 @@ impl RpcClient {
     }
 
     async fn resolve_gid(&self, prefix: &str) -> Result<String, String> {
-        let trimmed = prefix.trim();
-        if trimmed.len() == 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Ok(trimmed.to_ascii_lowercase());
+        let trimmed = prefix.trim().to_ascii_lowercase();
+        if trimmed.is_empty()
+            || trimmed.len() > 16
+            || !trimmed.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(format!("无效的 GID 前缀 '{trimmed}'"));
         }
-        let (_, active, waiting, stopped) = self.fetch_status_snapshot().await?;
+        if trimmed.len() == 16 {
+            return Ok(trimmed);
+        }
+        let (_, active, waiting, stopped) = self.fetch_status_snapshot(true).await?;
         let matches: Vec<String> = active
             .iter()
             .chain(waiting.iter())
             .chain(stopped.iter())
             .filter_map(|t| t["gid"].as_str())
-            .filter(|gid| gid.starts_with(trimmed))
+            .filter(|gid| gid.starts_with(&trimmed))
             .map(str::to_string)
             .collect();
 
@@ -372,12 +437,68 @@ impl RpcClient {
         report_simple_result("已恢复", target, res, json_mode, quiet)
     }
 
-    pub async fn remove(&self, gid_prefix: &str, json_mode: bool, quiet: bool) -> ExitCode {
+    pub async fn remove(
+        &self,
+        gid_prefix: &str,
+        delete_files: bool,
+        json_mode: bool,
+        quiet: bool,
+    ) -> ExitCode {
         let res = match self.resolve_gid(gid_prefix).await {
+            Ok(gid) if delete_files => self.remove_with_files(&gid).await,
             Ok(gid) => self.call("aria2.remove", vec![json!(gid)]).await,
             Err(e) => Err(e),
         };
         report_simple_result("已移除", gid_prefix, res, json_mode, quiet)
+    }
+
+    async fn remove_with_files(&self, gid: &str) -> Result<Value, String> {
+        if let Some(result) = self
+            .try_call("purrdl.removeTask", vec![json!(gid), json!(true)])
+            .await?
+        {
+            if result == false {
+                return Err("守护进程未能删除任务和文件".into());
+            }
+            return Ok(result);
+        }
+
+        // A remote daemon's paths must never be interpreted on the CLI machine.
+        let local = reqwest::Url::parse(&self.url).is_ok_and(|url| {
+            url.host_str().is_some_and(|host| {
+                matches!(host, "localhost" | "[::1]")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+        });
+        if !local {
+            return Err("远程守护进程不支持 purrdl.removeTask，不能安全地删除本地文件".into());
+        }
+        let status = self.call("aria2.tellStatus", vec![json!(gid)]).await?;
+        if status["gid"] != gid {
+            return Err("守护进程返回的 GID 不匹配，已取消删除".into());
+        }
+        let paths = local_download_paths(&status)?;
+        let removed = self.call("aria2.remove", vec![json!(gid)]).await;
+        let result = if matches!(
+            status["status"].as_str(),
+            Some("complete" | "error" | "removed")
+        ) {
+            // Aria2 needs removeDownloadResult for stopped tasks. Legacy PurrDL may
+            // already have deleted the record in aria2.remove, so either success suffices.
+            let purged = self
+                .call("aria2.removeDownloadResult", vec![json!(gid)])
+                .await;
+            removed.or(purged)?
+        } else {
+            removed?
+        };
+        if result != gid && result != "OK" && result != true {
+            return Err("守护进程未确认移除任务，未删除本地文件".into());
+        }
+        delete_local_files(&paths).await?;
+        Ok(result)
     }
 
     pub async fn purge(&self, json_mode: bool, quiet: bool) -> ExitCode {
@@ -411,13 +532,15 @@ fn report_simple_result(
             }
             ExitCode::SUCCESS
         }
-        Err(err) => {
-            if json_mode {
-                println!("{}", json!({ "ok": false, "error": err }));
-            } else {
-                eprintln!("错误: {err}");
-            }
-            ExitCode::FAILURE
-        }
+        Err(err) => report_error(&err, json_mode),
     }
+}
+
+fn report_error(err: &str, json_mode: bool) -> ExitCode {
+    if json_mode {
+        println!("{}", json!({ "ok": false, "error": err }));
+    } else {
+        eprintln!("错误: {err}");
+    }
+    ExitCode::FAILURE
 }

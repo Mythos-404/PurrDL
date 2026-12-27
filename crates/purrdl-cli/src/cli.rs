@@ -1,6 +1,7 @@
+use crate::input_file::{TargetSpec, parse_headers, parse_select_file_ranges, split_tracker_list};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use purrdl_core::FileConflictPolicy;
 use purrdl_core::format::parse_size;
+use purrdl_core::{ChecksumSpec, FileConflictPolicy};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -8,15 +9,16 @@ use std::path::PathBuf;
     name = "pdl",
     version,
     about = "PurrDL — 极速多线程启发式 & BitTorrent 命令行下载器",
-    args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true
+    override_usage = "pdl [OPTIONS] [TARGETS]...\n       pdl [GLOBAL OPTIONS] <COMMAND>"
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
+    // Track explicit download arguments separately: global --json/--rpc-url may
+    // precede subcommands, but download-only flags must never be silently ignored.
     #[command(flatten)]
-    pub download: DownloadArgs,
+    pub download: Option<DownloadArgs>,
 
     /// 覆盖 Aria2 JSON-RPC 接口地址（默认读取 PURRDL_RPC_URL 或自动发现后台守护进程）
     #[arg(long, global = true)]
@@ -37,6 +39,16 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// 生成终端 Shell 自动补全脚本 (powershell / bash / zsh / fish / elvish)
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// 查看后台守护进程指定任务的详细状态、文件列表、镜像源与错误信息
+    Info {
+        /// 任务 GID（支持前缀匹配）
+        gid: String,
+    },
     /// 查看后台守护进程下载队列与实时速率
     Status {
         /// 持续刷新状态面板（按 Ctrl+C 退出）
@@ -58,6 +70,9 @@ pub enum Command {
     Rm {
         /// 任务 GID（支持前缀匹配）
         gid: String,
+        /// 同时删除本地已下载的数据文件与临时文件
+        #[arg(short = 'F', long)]
+        delete_files: bool,
     },
     /// 清理所有已完成 / 失败的历史任务记录
     Purge,
@@ -85,7 +100,7 @@ pub struct DownloadArgs {
     /// 下载目标：HTTP/HTTPS 链接、magnet:? 磁力链接或本地 .torrent 文件路径
     pub targets: Vec<String>,
 
-    /// 从文本文件读取批量链接（支持 `#` 注释及 aria2 缩进式 dir/out/referer/header 局部选项）
+    /// 从文本文件读取批量链接（- 表示标准输入，支持 # 注释及 aria2 缩进式局部选项）
     #[arg(short = 'i', long)]
     pub input_file: Option<PathBuf>,
 
@@ -149,6 +164,18 @@ pub struct DownloadArgs {
     #[arg(long, value_parser = parse_size)]
     pub limit: Option<u64>,
 
+    /// 下载完成后校验文件哈希，例如 sha-256=... / md5=... 或直接填 64/40/32 位十六进制值
+    #[arg(long)]
+    pub checksum: Option<String>,
+
+    /// 多文件种子选集下载（1 起始序号，例如 "1,3-5"）
+    #[arg(long)]
+    pub select_file: Option<String>,
+
+    /// 附加 BitTorrent Tracker 地址（可重复传入或逗号分隔）
+    #[arg(long = "bt-tracker")]
+    pub bt_trackers: Vec<String>,
+
     /// BitTorrent 上传限速，例如 256K、2M、0（不限速）
     #[arg(long, value_parser = parse_size)]
     pub upload_limit: Option<u64>,
@@ -199,6 +226,44 @@ pub struct DownloadArgs {
 }
 
 impl DownloadArgs {
+    /// Resolve defaults before either backend starts work; local directives take precedence.
+    pub fn prepare_targets(&self, targets: &mut [TargetSpec]) -> Result<(), String> {
+        let headers = parse_headers(&self.headers, self.cookie.as_deref())?;
+        let selection = self
+            .select_file
+            .as_deref()
+            .map(parse_select_file_ranges)
+            .transpose()
+            .map_err(|e| format!("--select-file: {e}"))?;
+        let trackers: Vec<_> = self
+            .bt_trackers
+            .iter()
+            .flat_map(|raw| split_tracker_list(raw))
+            .collect();
+
+        if let [single] = targets {
+            if let Some(raw) = &self.checksum {
+                let checksum = ChecksumSpec::parse(raw).map_err(|e| format!("--checksum: {e}"))?;
+                single.checksum.get_or_insert(checksum);
+            }
+            if single.out.is_none() {
+                single.out.clone_from(&self.out);
+            }
+        }
+        for spec in targets {
+            if spec.select_files.is_none() {
+                spec.select_files.clone_from(&selection);
+            }
+            spec.bt_trackers.splice(..0, trackers.iter().cloned());
+            for (key, value) in &headers {
+                spec.headers
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub fn explicit_conflict_policy(&self) -> Option<FileConflictPolicy> {
         if self.force {
             Some(FileConflictPolicy::Overwrite)

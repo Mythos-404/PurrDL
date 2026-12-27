@@ -96,6 +96,9 @@ async fn direct_http_download_matches_sha256_and_emits_json() {
                     dir.to_str().unwrap(),
                     "-o",
                     "payload.bin",
+                    "--checksum",
+                    &format!("sha-256={expected_sha:x}"),
+                    "--no-proxy",
                     "-s",
                     "4",
                     "--json",
@@ -136,6 +139,115 @@ async fn direct_http_download_matches_sha256_and_emits_json() {
             .iter()
             .any(|v| v["event"] == "summary" && v["completed"] == 1 && v["failed"] == 0)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_sha256_never_publishes_or_replaces_a_file() {
+    let (url, srv) = start_range_server(b"abc".to_vec()).await;
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("file.bin");
+    let bad_checksum = format!("sha-256={}", "0".repeat(64));
+    for mode in ["new", "overwrite", "skip"] {
+        if mode != "new" {
+            std::fs::write(&target, b"keep this file").unwrap();
+        }
+        let mut command = Command::new(pdl_bin());
+        command.current_dir(tmp.path()).args([
+            &url,
+            "--no-proxy",
+            "--checksum",
+            &bad_checksum,
+            "--state-db",
+            "state.redb",
+            "--json",
+        ]);
+        if mode == "overwrite" {
+            command.arg("--force");
+        } else if mode == "new" {
+            command.args(["--retries", "1", "--retry-wait", "0"]);
+        }
+        let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        assert!(!output.status.success(), "{mode}");
+        let events: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let events = if mode == "new" {
+            assert_eq!(events[0]["event"], "retry");
+            assert_eq!(events[0]["attempt"], 1);
+            &events[1..]
+        } else {
+            &events[..]
+        };
+        assert_eq!(events.len(), 2, "{mode}: {events:?}");
+        assert_eq!(events[0]["event"], "error");
+        assert!(
+            events[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("sha-256 checksum mismatch"),
+            "{mode}: {events:?}"
+        );
+        assert_eq!(events[1]["event"], "summary");
+        assert_eq!(events[1]["failed"], 1);
+        assert_eq!(events[1]["completed"], 0);
+        assert_eq!(events[1]["skipped"], 0);
+        assert!(!tmp.path().join("file.bin.purrdl").exists());
+        if mode == "new" {
+            assert!(!target.exists());
+        } else {
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep this file");
+        }
+    }
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checksum_mismatch_from_stdin_is_not_reported_as_completed() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let (url, srv) = start_range_server(b"abc".to_vec()).await;
+    let tmp = TempDir::new().unwrap();
+    let mut child = Command::new(pdl_bin())
+        .current_dir(tmp.path())
+        .args([
+            "-i",
+            "-",
+            "--state-db",
+            "state.redb",
+            "--json",
+            "--no-proxy",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{url}\n  checksum=md5={}",
+        "0".repeat(32)
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    srv.abort();
+    assert!(!output.status.success());
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|v| v["event"] == "error" && v["error"].as_str().unwrap().contains("md5 校验失败")), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|v| v["event"] == "summary" && v["completed"] == 0 && v["failed"] == 1)
+    );
+    assert!(!events.iter().any(|v| v["event"] == "completed"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -275,6 +387,28 @@ async fn daemon_rpc_push_status_pause_resume_rm_and_purge() {
     let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert!(status_json["stats"].is_object());
 
+    // The daemon exposes empty per-server and per-peer lists for this magnet.
+    let info = run_pdl(vec![
+        "info".into(),
+        prefix.clone(),
+        "--rpc-url".into(),
+        rpc_url.clone(),
+        "--rpc-secret".into(),
+        "cli-secret".into(),
+        "--json".into(),
+    ])
+    .await;
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let detail: Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(detail["status"]["gid"], first_gid);
+    assert!(detail["status"]["files"][0]["uris"].is_array());
+    assert!(detail["servers"].is_array());
+    assert!(detail["peers"].is_array());
+
     // 4. Pause all, resume all, remove by 8-char GID prefix, purge
     let pause_all = run_pdl(vec![
         "pause".into(),
@@ -312,6 +446,65 @@ async fn daemon_rpc_push_status_pause_resume_rm_and_purge() {
     .await;
     assert!(purge.status.success());
 
+    server.stop();
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rm_by_prefix_deletes_a_paused_download_on_the_native_daemon() {
+    let tmp = TempDir::new().unwrap();
+    let engine = EngineHandle::start(
+        tmp.path().join("remove.redb"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let mut cfg = engine.get_config();
+    cfg.rpc_secret = "remove-secret".into();
+    engine.update_config(cfg).unwrap();
+    let id = engine
+        .add_uri(
+            vec!["https://example.com/data.bin".into()],
+            purrdl_core::TaskOptions {
+                dir: Some(tmp.path().into()),
+                out: Some("data.bin".into()),
+                pause_on_add: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let target = tmp.path().join("data.bin");
+    let partial = tmp.path().join("data.bin.purrdl");
+    std::fs::write(&target, b"data").unwrap();
+    std::fs::write(&partial, b"part").unwrap();
+    let server = RpcServerHandle::start("127.0.0.1:0", engine.clone(), None)
+        .await
+        .unwrap();
+    let output = Command::new(pdl_bin())
+        .args([
+            "--rpc-url",
+            &format!("http://{}/jsonrpc", server.local_addr),
+            "--rpc-secret",
+            "remove-secret",
+            "rm",
+            &id.as_str()[..8],
+            "-F",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(engine.get_task(&id).is_none());
+    // Native removal waits for workers to release any open file handles.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while target.exists() || partial.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("daemon did not delete the download and its partial file");
     server.stop();
     engine.shutdown();
 }

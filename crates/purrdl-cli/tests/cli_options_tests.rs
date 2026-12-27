@@ -17,6 +17,61 @@ fn pdl_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pdl")
 }
 
+#[test]
+fn generates_offline_completions_for_powershell_and_bash() {
+    for (shell, marker) in [
+        (
+            "powershell",
+            "Register-ArgumentCompleter -Native -CommandName 'pdl'",
+        ),
+        ("bash", "_pdl()"),
+    ] {
+        let output = Command::new(pdl_bin())
+            .args(["completions", shell])
+            .env("PURRDL_RPC_URL", "http://127.0.0.1:0/unreachable")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let script = String::from_utf8(output.stdout).unwrap();
+        for keyword in [
+            marker,
+            "--checksum",
+            "--select-file",
+            "--bt-tracker",
+            "--delete-files",
+        ] {
+            assert!(script.contains(keyword), "{shell} missing {keyword}");
+        }
+    }
+}
+
+#[test]
+fn rejects_bad_options_before_creating_state_or_contacting_rpc() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("unexpected.redb");
+    for daemon in [false, true] {
+        for (name, value) in [("--checksum", "md5=abc"), ("--select-file", "1,0")] {
+            let mut cmd = Command::new(pdl_bin());
+            if daemon {
+                cmd.args(["--daemon", "--rpc-url", "http://127.0.0.1:0/unreachable"]);
+            }
+            let output = cmd
+                .args(["https://example.com/file.bin", name, value, "--state-db"])
+                .arg(&db)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(stderr.contains(&format!("错误: {name}:")), "{stderr}");
+            assert!(!db.exists());
+        }
+    }
+}
+
 struct InspectState {
     payload_a: Vec<u8>,
     payload_b: Vec<u8>,
