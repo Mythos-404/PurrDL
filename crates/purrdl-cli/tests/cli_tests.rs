@@ -657,7 +657,12 @@ async fn direct_prunes_orphan_checkpoint_when_partial_file_deleted() {
     .unwrap();
 
     srv.abort();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "pdl failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(std::fs::read(tmp.path().join("file.bin")).unwrap(), payload);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(

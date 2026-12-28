@@ -668,6 +668,13 @@ async fn pause_during_backoff_and_nonretryable_errors_stay_stopped() {
     let idle = engine.subscribe();
     tokio::time::sleep(Duration::from_millis(1150)).await;
     assert_eq!(engine.get_task(&id).unwrap().status, TaskStatus::Paused);
-    assert!(idle.is_empty());
+    let mut unexpected = Vec::new();
+    while let Ok(ev) = idle.try_recv() {
+        unexpected.push(ev);
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected idle events: {unexpected:?}"
+    );
     engine.shutdown_and_wait().await;
 }
