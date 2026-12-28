@@ -75,7 +75,7 @@ async fn high_concurrency_16_worker_throughput_verification() {
         "16-worker 32 MiB local HTTP/1.1 download + disk write: {:.1} MB/s ({:?})",
         mb_per_sec, elapsed
     );
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -193,7 +193,7 @@ async fn lazy_ramp_up_uses_single_connection_for_fast_small_file() {
     let written = std::fs::read(&completed_path).unwrap();
     assert_eq!(sha256_bytes(&written), expected_hash);
     println!("Lazy fast 600 KiB file completed with exactly {hits} Range GET request");
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -327,7 +327,7 @@ async fn lazy_ramp_up_progressively_scales_on_throttled_connections() {
         "Lazy progressive ramp-up scaled to {max_observed_segments} segments ({} GETs)",
         get_hits.load(Ordering::SeqCst)
     );
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -490,7 +490,7 @@ async fn lazy_ramp_up_auto_brakes_on_429_rate_limit() {
     let written = std::fs::read(&completed_path).unwrap();
     assert_eq!(sha256_bytes(&written), expected_hash);
     println!("Lazy 429 auto-brake completed cleanly: total_reqs={reqs}, 429s={rej}");
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -686,5 +686,5 @@ async fn heuristic_learns_host_429_cap_and_avoids_429_on_second_download() {
     assert_eq!(engine.clear_host_profiles().unwrap(), 1);
     assert!(engine.list_host_profiles().is_empty());
     println!("Per-host heuristic learning verified: learned cap={cap}, 2nd run 429s=0");
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }

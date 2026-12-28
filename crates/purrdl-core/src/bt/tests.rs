@@ -179,9 +179,9 @@ async fn paused_torrent_is_never_restarted_by_a_warm_or_cold_session() {
         assert!(bits.exists());
     }
     engine.remove(&first, false).unwrap();
-    manager.shutdown().await;
-    engine.shutdown();
-    let _ = std::fs::remove_dir_all(&manager.resume_dir);
+    let resume_dir = engine.inner.bt_manager.resume_dir.clone();
+    engine.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(&resume_dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -213,8 +213,7 @@ async fn completed_single_torrent_runs_explicit_checksum() {
         .unwrap();
     let done = wait_for(&engine, &id, TaskStatus::Complete).await;
     assert_eq!(done.checksum_verified, Some(true));
-    let manager = &engine.inner.bt_manager;
-    manager.shutdown().await;
-    engine.shutdown();
-    let _ = std::fs::remove_dir_all(&manager.resume_dir);
+    let resume_dir = engine.inner.bt_manager.resume_dir.clone();
+    engine.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(&resume_dir);
 }

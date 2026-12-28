@@ -272,7 +272,7 @@ async fn retries_transient_failure_and_supports_no_resume() {
                 },
             )
             .unwrap();
-        engine.shutdown();
+        engine.shutdown_and_wait().await;
     }
     std::fs::write(tmp.path().join("flaky.bin.purrdl"), b"stale-partial").unwrap();
 

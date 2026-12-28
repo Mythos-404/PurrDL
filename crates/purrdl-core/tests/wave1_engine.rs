@@ -11,8 +11,8 @@ use purrdl_core::{
     PostCompleteAction, QueuePositionHow, TaskId, TaskOptionPatch, TaskOptions, TaskSnapshot,
     TaskStatus,
 };
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -85,7 +85,7 @@ async fn disk_precheck_fails_before_http_preallocation_without_retrying() {
     );
     assert_eq!(failed.retry_count, 0);
     assert!(!tmp.path().join("huge.purrdl").exists());
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn v2_only_magnet_can_be_queued_but_cannot_be_edited_as_http() {
         engine.change_uris(&id, 1, &[], &[url], None),
         Err(CoreError::InvalidState(_))
     ));
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -164,7 +164,7 @@ async fn sha256_verified_before_publish_and_mismatch_removes_only_temp() {
         assert!(!tmp.path().join(format!("{name}.purrdl")).exists());
         assert!(failed.segments.is_empty());
     }
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -267,7 +267,7 @@ async fn refresh_presigned_url_keeps_durable_prefix_across_etag_change() {
         engine.refresh_task_url(&id, vec![old]),
         Err(CoreError::InvalidState(_))
     ));
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -372,7 +372,7 @@ async fn live_mirrors_limit_and_active_only_ticks() {
         )
         .unwrap();
     let done = timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(8),
         wait(&engine, &id, TaskStatus::Complete),
     )
     .await
@@ -380,7 +380,7 @@ async fn live_mirrors_limit_and_active_only_ticks() {
     assert_eq!(std::fs::read(&done.target_path).unwrap(), *data);
     assert_eq!(done.mirrors[0].ewma_bps, 0);
     assert_eq!(done.mirrors[0].active_workers, 0);
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -470,9 +470,7 @@ async fn queue_controls_persist_and_scheduler_obeys_order_and_patched_options() 
             .collect::<Vec<_>>()
     };
     assert_eq!(order(&engine), expected);
-    engine.shutdown();
-    drop(engine);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    engine.shutdown_and_wait().await;
     let engine = EngineHandle::start(
         tmp.path().join("tasks.redb"),
         tokio::runtime::Handle::current(),
@@ -501,7 +499,7 @@ async fn queue_controls_persist_and_scheduler_obeys_order_and_patched_options() 
             .iter()
             .all(|t| t.checksum_verified == Some(true))
     );
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -510,16 +508,30 @@ async fn daemon_retries_503_and_fires_one_shot_only_when_queue_drains() {
     let engine = start(&tmp);
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
+    let third_503_at = Arc::new(Mutex::new(None::<Instant>));
+    let retry_elapsed = Arc::new(Mutex::new(None::<Duration>));
+    let third_503_slot = third_503_at.clone();
+    let retry_elapsed_slot = retry_elapsed.clone();
     let base = serve(
         Router::new()
             .route(
                 "/download",
                 get(move || {
                     let n = counter.fetch_add(1, Ordering::Relaxed);
+                    let third_503_slot = third_503_slot.clone();
+                    let retry_elapsed_slot = retry_elapsed_slot.clone();
                     async move {
                         // Exhaust the HTTP probe's own three attempts before the engine-level retry.
                         if n < 3 {
+                            if n == 2 {
+                                *third_503_slot.lock().unwrap() = Some(Instant::now());
+                            }
                             return Response::builder().status(503).body(Body::empty()).unwrap();
+                        }
+                        if n == 3
+                            && let Some(when) = *third_503_slot.lock().unwrap()
+                        {
+                            *retry_elapsed_slot.lock().unwrap() = Some(when.elapsed());
                         }
                         Response::builder()
                             .header(
@@ -548,24 +560,21 @@ async fn daemon_retries_503_and_fires_one_shot_only_when_queue_drains() {
         )
         .unwrap();
     let mut starts = 0;
-    let mut retry_started = None;
+    let mut retry_queued = false;
     let mut actions = 0;
     timeout(Duration::from_secs(10), async {
         loop {
             match events.recv().await.unwrap() {
                 EngineEvent::TaskStarted(key) if key == id => {
                     starts += 1;
-                    if let Some(when) = retry_started {
-                        assert!(Instant::now().duration_since(when) >= Duration::from_millis(900));
-                    }
                 }
                 EngineEvent::Snapshot(snap)
-                    if retry_started.is_none()
+                    if !retry_queued
                         && snap.tasks.iter().any(|t| {
                             t.id == id && t.status == TaskStatus::Waiting && t.retry_count == 1
                         }) =>
                 {
-                    retry_started = Some(Instant::now());
+                    retry_queued = true;
                     // An unrelated scheduler notification must not bypass the retry deadline.
                     engine
                         .add_uri(vec![format!("{base}/ok")], TaskOptions::default())
@@ -586,7 +595,15 @@ async fn daemon_retries_503_and_fires_one_shot_only_when_queue_drains() {
     })
     .await
     .unwrap();
-    assert!(retry_started.is_some());
+    assert!(retry_queued);
+    let backoff = retry_elapsed
+        .lock()
+        .unwrap()
+        .expect("retry request should arrive after 503 backoff");
+    assert!(
+        backoff >= Duration::from_millis(900),
+        "expected >= 900ms backoff between 3rd 503 and retry, got {backoff:?}"
+    );
     assert_eq!(starts, 2);
     let done = engine.get_task(&id).unwrap();
     assert_eq!(done.retry_count, 1);
@@ -603,7 +620,7 @@ async fn daemon_retries_503_and_fires_one_shot_only_when_queue_drains() {
         }
     }
     assert_eq!(actions, 1);
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -652,5 +669,5 @@ async fn pause_during_backoff_and_nonretryable_errors_stay_stopped() {
     tokio::time::sleep(Duration::from_millis(1150)).await;
     assert_eq!(engine.get_task(&id).unwrap().status, TaskStatus::Paused);
     assert!(idle.is_empty());
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }

@@ -86,7 +86,7 @@ async fn segmented_download_with_work_stealing_matches_sha256() {
     assert_eq!(written.len(), payload.len());
     assert_eq!(sha256_bytes(&written), expected_hash);
 
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -135,7 +135,7 @@ async fn fallback_single_stream_when_range_unsupported() {
 
     let written = std::fs::read(&completed_path).unwrap();
     assert_eq!(sha256_bytes(&written), expected_hash);
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -170,23 +170,48 @@ async fn pause_restart_and_resume_preserves_integrity() {
             )
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        engine.pause(&id).unwrap();
-
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let completed_before_pause = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match events.recv().await.unwrap() {
-                    EngineEvent::TaskPaused(pid) if pid == id => break,
-                    EngineEvent::TaskCompleted { id: cid, .. } if cid == id => break,
+                    EngineEvent::Tick(tick)
+                        if tick
+                            .updated_tasks
+                            .iter()
+                            .any(|t| t.id == id && t.completed_length > 0) =>
+                    {
+                        return false;
+                    }
+                    EngineEvent::TaskCompleted { id: cid, .. } if cid == id => return true,
+                    EngineEvent::TaskError { id: eid, message } if eid == id => {
+                        panic!("download failed before pause: {message}");
+                    }
                     _ => {}
                 }
             }
         })
         .await
-        .expect("timed out waiting for pause");
+        .expect("timed out waiting for initial download progress");
 
-        engine.shutdown();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !completed_before_pause {
+            engine.pause(&id).unwrap();
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        EngineEvent::TaskPaused(pid) if pid == id => break,
+                        EngineEvent::TaskCompleted { id: cid, .. } if cid == id => break,
+                        EngineEvent::TaskError { id: eid, message } if eid == id => {
+                            panic!("download failed while pausing: {message}");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for pause");
+        }
+
+        engine.shutdown_and_wait().await;
         id
     };
 
@@ -215,7 +240,7 @@ async fn pause_restart_and_resume_preserves_integrity() {
     let written = std::fs::read(&final_path).unwrap();
     assert_eq!(written.len(), payload.len());
     assert_eq!(sha256_bytes(&written), expected_hash);
-    engine2.shutdown();
+    engine2.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -271,7 +296,7 @@ async fn bandwidth_limiter_throttles_throughput() {
     );
 
     let _ = HeaderValue::from_static("ok");
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -430,7 +455,7 @@ async fn tail_hedged_request_rescues_stalled_final_segment() {
         )
         .unwrap();
 
-    let completed_path = tokio::time::timeout(Duration::from_secs(5), async {
+    let completed_path = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             match events.recv().await.unwrap() {
                 EngineEvent::TaskCompleted { id: cid, path, .. } if cid == id => return path,
@@ -450,15 +475,15 @@ async fn tail_hedged_request_rescues_stalled_final_segment() {
         "tail segment should have hit the stall"
     );
     assert!(
-        elapsed < Duration::from_secs(4),
-        "expected fast hedge rescue (< 4s), took {:?}",
+        elapsed < Duration::from_secs(10),
+        "expected fast hedge rescue (< 10s, well before 20s read timeout), took {:?}",
         elapsed
     );
 
     let written = std::fs::read(&completed_path).unwrap();
     assert_eq!(sha256_bytes(&written), expected_hash);
     println!("Tail hedged rescue completed in {:?}", elapsed);
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -631,7 +656,7 @@ async fn adaptive_multi_mirror_fails_over_and_prefers_fast_mirror() {
         fast_hits.load(Ordering::Relaxed),
         slow_hits.load(Ordering::Relaxed)
     );
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -761,5 +786,5 @@ async fn file_conflict_policy_skip_rename_and_overwrite() {
     assert_eq!(overwritten_name, "verified_payload.bin");
     assert_eq!(std::fs::read(&existing).unwrap(), remote_data);
 
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }

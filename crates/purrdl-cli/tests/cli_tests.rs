@@ -283,7 +283,7 @@ async fn direct_concurrent_cli_falls_back_when_state_db_locked() {
     .await
     .unwrap();
 
-    holder.shutdown();
+    holder.shutdown_and_wait().await;
     srv.abort();
 
     assert!(
@@ -447,7 +447,7 @@ async fn daemon_rpc_push_status_pause_resume_rm_and_purge() {
     assert!(purge.status.success());
 
     server.stop();
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -506,7 +506,7 @@ async fn rm_by_prefix_deletes_a_paused_download_on_the_native_daemon() {
     .await
     .expect("daemon did not delete the download and its partial file");
     server.stop();
-    engine.shutdown();
+    engine.shutdown_and_wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -633,7 +633,7 @@ async fn direct_prunes_orphan_checkpoint_when_partial_file_deleted() {
                 },
             )
             .unwrap();
-        engine.shutdown();
+        engine.shutdown_and_wait().await;
     }
 
     let out = tokio::task::spawn_blocking({
