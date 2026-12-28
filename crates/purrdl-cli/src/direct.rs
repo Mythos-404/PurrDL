@@ -65,14 +65,14 @@ pub async fn run_direct(
         Ok(d) => d,
         Err(err) => {
             eprintln!("错误: {err}");
-            cleanup_engine(engine, temp_db_to_clean);
+            cleanup_engine(engine, temp_db_to_clean).await;
             return ExitCode::FAILURE;
         }
     };
 
     if let Err(err) = apply_engine_config(&engine, &default_dir, args) {
         eprintln!("错误: 应用配置失败: {err}");
-        cleanup_engine(engine, temp_db_to_clean);
+        cleanup_engine(engine, temp_db_to_clean).await;
         return ExitCode::FAILURE;
     }
 
@@ -176,7 +176,7 @@ pub async fn run_direct(
     }
 
     if pending.is_empty() {
-        cleanup_engine(engine, temp_db_to_clean);
+        cleanup_engine(engine, temp_db_to_clean).await;
         return if failed_count > 0 {
             ExitCode::FAILURE
         } else {
@@ -343,7 +343,7 @@ pub async fn run_direct(
         }
     }
 
-    cleanup_engine(engine, temp_db_to_clean);
+    cleanup_engine(engine, temp_db_to_clean).await;
 
     if interrupted {
         return ExitCode::from(130);
@@ -521,9 +521,8 @@ fn has_resumable_disk_data(task: &TaskSnapshot) -> bool {
     }
 }
 
-fn cleanup_engine(engine: EngineHandle, temp_db: Option<PathBuf>) {
-    engine.shutdown();
-    drop(engine);
+async fn cleanup_engine(engine: EngineHandle, temp_db: Option<PathBuf>) {
+    engine.shutdown_and_wait().await;
     if let Some(path) = temp_db {
         let _ = std::fs::remove_file(path);
     }
