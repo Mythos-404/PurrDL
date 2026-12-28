@@ -63,6 +63,7 @@ pub(super) struct EngineInner {
     pub(super) schedule_notify: Notify,
     pub(super) active_notify: Notify,
     pub(super) shutdown_tx: watch::Sender<bool>,
+    background_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Clone)]
@@ -130,27 +131,32 @@ impl EngineHandle {
             schedule_notify: Notify::new(),
             active_notify: Notify::new(),
             shutdown_tx,
+            background_tasks: Mutex::new(Vec::new()),
         });
 
-        let handle = Self {
-            inner: Arc::clone(&inner),
-            tokio_handle: tokio_handle.clone(),
-        };
-
-        let sched_handle = handle.clone();
+        let sched_inner = Arc::clone(&inner);
         let sched_shutdown = shutdown_rx.clone();
-        tokio_handle.spawn(async move {
-            scheduler_loop(sched_handle, sched_shutdown).await;
+        let sched_task = tokio_handle.spawn(async move {
+            scheduler_loop(sched_inner, sched_shutdown).await;
         });
 
         let tick_inner = Arc::clone(&inner);
-        tokio_handle.spawn(async move {
+        let tick_task = tokio_handle.spawn(async move {
             progress_broadcaster_loop(tick_inner, shutdown_rx).await;
         });
 
+        inner
+            .background_tasks
+            .lock()
+            .expect("background tasks poisoned")
+            .extend([sched_task, tick_task]);
+
         inner.schedule_notify.notify_one();
 
-        Ok(handle)
+        Ok(Self {
+            inner,
+            tokio_handle,
+        })
     }
 
     pub fn subscribe(&self) -> async_channel::Receiver<EngineEvent> {
@@ -566,7 +572,7 @@ impl EngineHandle {
         self.inner.build_snapshot()
     }
 
-    pub fn shutdown(&self) {
+    fn signal_shutdown(&self) {
         let _ = self.inner.shutdown_tx.send(true);
         let mut active_cancels = Vec::new();
         {
@@ -582,9 +588,32 @@ impl EngineHandle {
         }
         self.inner.schedule_notify.notify_waiters();
         self.inner.active_notify.notify_waiters();
+    }
+
+    pub fn shutdown(&self) {
+        self.signal_shutdown();
         let bt = Arc::clone(&self.inner.bt_manager);
         self.tokio_handle.spawn(async move {
             bt.shutdown().await;
         });
+    }
+
+    /// Gracefully stop the engine and wait until all background loops, active tasks,
+    /// and the BitTorrent session have exited and released their `redb` database lock.
+    pub async fn shutdown_and_wait(self) {
+        self.signal_shutdown();
+        let handles = std::mem::take(
+            &mut *self
+                .inner
+                .background_tasks
+                .lock()
+                .expect("background tasks poisoned"),
+        );
+        let bt = Arc::clone(&self.inner.bt_manager);
+        drop(self);
+        for handle in handles {
+            let _ = handle.await;
+        }
+        bt.shutdown().await;
     }
 }

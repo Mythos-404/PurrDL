@@ -1,4 +1,4 @@
-use super::{ActiveRuntime, EngineHandle, EngineInner, EngineState, TaskEntry};
+use super::{ActiveRuntime, EngineInner, EngineState, TaskEntry};
 use crate::bt::{BtRunContext, run_bt_task};
 use crate::config::{AppConfig, PostCompleteAction};
 use crate::error::{CoreError, CoreResult};
@@ -231,57 +231,75 @@ pub(super) fn compute_global_stats(state: &EngineState) -> GlobalStats {
     stats
 }
 
-pub(super) async fn scheduler_loop(handle: EngineHandle, mut shutdown_rx: watch::Receiver<bool>) {
-    let inner = &handle.inner;
-    while !*shutdown_rx.borrow() {
-        let to_launch = {
+pub(super) async fn scheduler_loop(
+    inner: Arc<EngineInner>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut running = tokio::task::JoinSet::new();
+    while !*shutdown_rx.borrow_and_update() {
+        let (shutting_down, to_launch) = {
             let mut state = inner.state.write().expect("state poisoned");
-            let active = state
-                .tasks
-                .values()
-                .filter(|e| e.record.status == TaskStatus::Active)
-                .count();
-            let slots = state.config.max_concurrent_downloads.saturating_sub(active);
-            let now = now_ms();
-            let mut waiting: Vec<_> = state
-                .tasks
-                .values()
-                .filter(|e| e.record.status == TaskStatus::Waiting && e.delayed_until_ms <= now)
-                .map(|e| (e.record.queue_key(), e.record.id.clone()))
-                .collect();
-            waiting.sort_by_key(|(key, _)| *key);
-            let mut launch = Vec::new();
-            if slots > 0 && !waiting.is_empty() {
-                inner.apply_limits(&state.config);
+            if *shutdown_rx.borrow_and_update() {
+                (true, Vec::new())
+            } else {
+                let active = state
+                    .tasks
+                    .values()
+                    .filter(|e| e.record.status == TaskStatus::Active)
+                    .count();
+                let slots = state.config.max_concurrent_downloads.saturating_sub(active);
+                let now = now_ms();
+                let mut waiting: Vec<_> = state
+                    .tasks
+                    .values()
+                    .filter(|e| e.record.status == TaskStatus::Waiting && e.delayed_until_ms <= now)
+                    .map(|e| (e.record.queue_key(), e.record.id.clone()))
+                    .collect();
+                waiting.sort_by_key(|(key, _)| *key);
+                let mut launch = Vec::new();
+                if slots > 0 && !waiting.is_empty() {
+                    inner.apply_limits(&state.config);
+                }
+                for (_, id) in waiting.into_iter().take(slots) {
+                    let config = state.config.clone();
+                    let entry = state.tasks.get_mut(&id).expect("queued task");
+                    entry.delayed_until_ms = 0;
+                    entry.record.status = TaskStatus::Active;
+                    entry.record.error_message = None;
+                    entry.record.checksum_verified = None;
+                    entry.record.updated_at_ms = now;
+                    let (rt, cancel_rx) = ActiveRuntime::new(&entry.record, &config);
+                    entry.runtime = Some(Arc::clone(&rt));
+                    let _ = inner.storage.save_task(&entry.record);
+                    launch.push((entry.record.clone(), config, rt, cancel_rx));
+                }
+                (false, launch)
             }
-            for (_, id) in waiting.into_iter().take(slots) {
-                let config = state.config.clone();
-                let entry = state.tasks.get_mut(&id).expect("queued task");
-                entry.delayed_until_ms = 0;
-                entry.record.status = TaskStatus::Active;
-                entry.record.error_message = None;
-                entry.record.checksum_verified = None;
-                entry.record.updated_at_ms = now;
-                let (rt, cancel_rx) = ActiveRuntime::new(&entry.record, &config);
-                entry.runtime = Some(Arc::clone(&rt));
-                let _ = inner.storage.save_task(&entry.record);
-                launch.push((entry.record.clone(), config, rt, cancel_rx));
-            }
-            launch
         };
+        if shutting_down {
+            break;
+        }
         if !to_launch.is_empty() {
             inner.active_notify.notify_one();
             for (record, config, rt, cancel_rx) in to_launch {
                 inner.broadcast(EngineEvent::TaskStarted(record.id.clone()));
-                tokio::spawn(run_task(Arc::clone(inner), record, config, rt, cancel_rx));
+                running.spawn(run_task(Arc::clone(&inner), record, config, rt, cancel_rx));
             }
             inner.broadcast_snapshot();
         }
         tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow_and_update() {
+                    break;
+                }
+            }
             _ = inner.schedule_notify.notified() => {},
-            _ = shutdown_rx.changed() => break,
+            Some(_) = running.join_next(), if !running.is_empty() => {},
         }
     }
+    while running.join_next().await.is_some() {}
+    drop(inner);
 }
 
 async fn run_task(
@@ -481,17 +499,29 @@ fn handle_task_finished(
     drop(state);
     if let Some(deadline) = retry_at {
         // A one-shot wakeup must not hold the database open across shutdown.
+        let mut shutdown_rx = inner.shutdown_tx.subscribe();
         let weak = Arc::downgrade(inner);
         let id = task_id.clone();
         tokio::spawn(async move {
             // Wall-clock deadlines and Tokio's monotonic clock can differ slightly.
             // Re-arm only if the deadline has not actually arrived yet.
             loop {
+                if *shutdown_rx.borrow_and_update() {
+                    return;
+                }
                 let remaining = deadline.saturating_sub(now_ms());
                 if remaining == 0 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(remaining)).await;
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow_and_update() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(remaining)) => {}
+                }
             }
             if let Some(inner) = weak.upgrade()
                 && inner
@@ -521,7 +551,7 @@ pub(super) async fn progress_broadcaster_loop(
     const TICK_MS: u64 = 250;
     let mut ticks = 0u32;
     let mut was_active = false;
-    while !*shutdown_rx.borrow() {
+    while !*shutdown_rx.borrow_and_update() {
         let active = inner
             .state
             .read()
@@ -536,14 +566,24 @@ pub(super) async fn progress_broadcaster_loop(
                 compact_process_heap();
             }
             tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
+                }
                 _ = inner.active_notify.notified() => continue,
-                _ = shutdown_rx.changed() => break,
             }
         }
         was_active = true;
         tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow_and_update() {
+                    break;
+                }
+            }
             _ = tokio::time::sleep(Duration::from_millis(TICK_MS)) => {},
-            _ = shutdown_rx.changed() => break,
         }
         ticks = ticks.wrapping_add(1);
         {
@@ -590,6 +630,7 @@ pub(super) async fn progress_broadcaster_loop(
             let _ = tokio::task::spawn_blocking(move || inner.checkpoint()).await;
         }
     }
+    drop(inner);
 }
 
 #[cfg(windows)]
