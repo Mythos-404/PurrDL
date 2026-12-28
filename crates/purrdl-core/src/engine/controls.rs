@@ -62,9 +62,9 @@ impl EngineHandle {
             let result = edit(entry)?;
             entry.record.updated_at_ms = now_ms();
             self.inner.storage.save_task(&entry.record)?;
+            self.inner.emit_snapshot_locked(&mut state);
             result
         };
-        self.inner.broadcast_snapshot();
         Ok(result)
     }
 
@@ -227,20 +227,17 @@ impl EngineHandle {
                 let entry = state.tasks.get_mut(&record.id).expect("queued task");
                 entry.record = record;
             }
+            self.inner.emit_snapshot_locked(&mut state);
             new_pos
         };
         self.inner.schedule_notify.notify_one();
-        self.inner.broadcast_snapshot();
         Ok(new_pos)
     }
 
     pub fn set_post_complete_action(&self, action: PostCompleteAction) {
-        self.inner
-            .state
-            .write()
-            .expect("state poisoned")
-            .post_complete_action = action;
-        self.inner.broadcast_snapshot();
+        let mut state = self.inner.state.write().expect("state poisoned");
+        state.post_complete_action = action;
+        self.inner.emit_snapshot_locked(&mut state);
     }
 
     pub fn get_post_complete_action(&self) -> PostCompleteAction {

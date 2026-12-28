@@ -262,8 +262,8 @@ impl EngineHandle {
                 },
             );
             state.emit(EngineEvent::TaskAdded(id.clone()));
+            self.inner.emit_snapshot_locked(&mut state);
         }
-        self.inner.broadcast_snapshot();
         self.inner.schedule_notify.notify_one();
         Ok(id)
     }
@@ -292,39 +292,32 @@ impl EngineHandle {
     }
 
     pub fn pause(&self, id: &TaskId) -> CoreResult<()> {
-        let updated = {
-            let mut state = self.inner.state.write().expect("state poisoned");
-            let entry = state
-                .tasks
-                .get_mut(id)
-                .ok_or_else(|| CoreError::TaskNotFound(id.to_string()))?;
+        let mut state = self.inner.state.write().expect("state poisoned");
+        let entry = state
+            .tasks
+            .get_mut(id)
+            .ok_or_else(|| CoreError::TaskNotFound(id.to_string()))?;
 
-            match entry.record.status {
-                TaskStatus::Active => {
-                    if let Some(ref rt) = entry.runtime {
-                        let _ = rt.cancel_tx.send(CancelReason::Pause);
-                    }
-                    false
-                }
-                TaskStatus::Waiting => {
-                    entry.record.status = TaskStatus::Paused;
-                    entry.record.updated_at_ms = now_ms();
-                    self.inner.storage.save_task(&entry.record)?;
-                    true
-                }
-                TaskStatus::Paused => false,
-                other => {
-                    return Err(CoreError::InvalidState(format!(
-                        "cannot pause task in state {:?}",
-                        other
-                    )));
+        match entry.record.status {
+            TaskStatus::Active => {
+                if let Some(ref rt) = entry.runtime {
+                    let _ = rt.cancel_tx.send(CancelReason::Pause);
                 }
             }
-        };
-
-        if updated {
-            self.inner.broadcast(EngineEvent::TaskPaused(id.clone()));
-            self.inner.broadcast_snapshot();
+            TaskStatus::Waiting => {
+                entry.record.status = TaskStatus::Paused;
+                entry.record.updated_at_ms = now_ms();
+                self.inner.storage.save_task(&entry.record)?;
+                state.emit(EngineEvent::TaskPaused(id.clone()));
+                self.inner.emit_snapshot_locked(&mut state);
+            }
+            TaskStatus::Paused => {}
+            other => {
+                return Err(CoreError::InvalidState(format!(
+                    "cannot pause task in state {:?}",
+                    other
+                )));
+            }
         }
         Ok(())
     }
@@ -411,16 +404,17 @@ impl EngineHandle {
     }
 
     pub fn remove(&self, id: &TaskId, delete_files: bool) -> CoreResult<()> {
-        let removed = {
+        let (removed, had_runtime) = {
             let mut state = self.inner.state.write().expect("state poisoned");
             let entry = state
                 .tasks
                 .remove(id)
                 .ok_or_else(|| CoreError::TaskNotFound(id.to_string()))?;
+            let had_runtime = entry.runtime.is_some();
             if let Some(ref rt) = entry.runtime {
                 let _ = rt.cancel_tx.send(CancelReason::Remove);
             }
-            entry.record
+            (entry.record, had_runtime)
         };
 
         let _ = self.inner.storage.delete_task(id);
@@ -435,32 +429,64 @@ impl EngineHandle {
             });
         }
 
-        if delete_files {
-            let temp = removed.temp_path();
-            let target = removed.target_path();
-            self.tokio_handle.spawn(async move {
-                // Brief wait so cancelled workers release file handles on Windows.
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let _ = tokio::fs::remove_file(&temp).await;
-                if target.is_dir() {
-                    let _ = tokio::fs::remove_dir_all(&target).await;
-                } else {
-                    let _ = tokio::fs::remove_file(&target).await;
-                }
-            });
-        } else {
-            // Always clean up partial `.purrdl` file when a non-complete task is removed.
-            if removed.status != TaskStatus::Complete {
-                let temp = removed.temp_path();
+        let remove_temp = delete_files || removed.status != TaskStatus::Complete;
+        let temp = remove_temp.then(|| removed.temp_path());
+        let target = delete_files.then(|| removed.target_path());
+        if temp.is_some() || target.is_some() {
+            if had_runtime {
+                let weak = Arc::downgrade(&self.inner);
                 self.tokio_handle.spawn(async move {
+                    // Brief wait so cancelled workers release file handles on Windows.
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    let _ = tokio::fs::remove_file(&temp).await;
+                    let (skip_temp, skip_target) = weak
+                        .upgrade()
+                        .map(|inner| {
+                            let state = inner.state.read().expect("state poisoned");
+                            let skip_temp = temp.as_ref().is_some_and(|p| {
+                                state.tasks.values().any(|e| e.record.temp_path() == *p)
+                            });
+                            let skip_target = target.as_ref().is_some_and(|p| {
+                                state.tasks.values().any(|e| e.record.target_path() == *p)
+                            });
+                            (skip_temp, skip_target)
+                        })
+                        .unwrap_or((false, false));
+                    if let Some(temp) = temp
+                        && !skip_temp
+                    {
+                        let _ = tokio::fs::remove_file(&temp).await;
+                    }
+                    if let Some(target) = target
+                        && !skip_target
+                    {
+                        if target.is_dir() {
+                            let _ = tokio::fs::remove_dir_all(&target).await;
+                        } else {
+                            let _ = tokio::fs::remove_file(&target).await;
+                        }
+                    }
                 });
+            } else {
+                // Non-active tasks hold no open worker handles; delete synchronously so an
+                // immediate re-enqueue to the same path cannot race with a delayed cleanup.
+                if let Some(temp) = temp {
+                    let _ = std::fs::remove_file(&temp);
+                }
+                if let Some(target) = target {
+                    if target.is_dir() {
+                        let _ = std::fs::remove_dir_all(&target);
+                    } else {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                }
             }
         }
 
-        self.inner.broadcast(EngineEvent::TaskRemoved(id.clone()));
-        self.inner.broadcast_snapshot();
+        {
+            let mut state = self.inner.state.write().expect("state poisoned");
+            state.emit(EngineEvent::TaskRemoved(id.clone()));
+            self.inner.emit_snapshot_locked(&mut state);
+        }
         self.inner.schedule_notify.notify_one();
         Ok(())
     }
@@ -550,10 +576,10 @@ impl EngineHandle {
                 }
             }
             state.config = normalized.clone();
+            state.emit(EngineEvent::ConfigUpdated(normalized));
+            self.inner.emit_snapshot_locked(&mut state);
         }
 
-        self.inner.broadcast(EngineEvent::ConfigUpdated(normalized));
-        self.inner.broadcast_snapshot();
         self.inner.schedule_notify.notify_one();
         Ok(())
     }

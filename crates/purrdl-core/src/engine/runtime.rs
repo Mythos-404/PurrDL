@@ -81,32 +81,29 @@ impl EngineInner {
         }
     }
 
-    pub(super) fn broadcast(&self, event: EngineEvent) {
-        let mut state = self.state.write().expect("state poisoned");
-        state.emit(event);
+    pub(super) fn emit_snapshot_locked(&self, state: &mut EngineState) {
+        if !state.subscribers.is_empty() {
+            let snapshot = self.snapshot_locked(state);
+            state.emit(EngineEvent::Snapshot(snapshot));
+        }
     }
 
     pub(super) fn broadcast_snapshot(&self) {
         // Capture and enqueue together: an older full snapshot must not arrive after
         // a newer tick or terminal transition on another worker thread.
         let mut state = self.state.write().expect("state poisoned");
-        if !state.subscribers.is_empty() {
-            let snapshot = self.snapshot_locked(&state);
-            state.emit(EngineEvent::Snapshot(snapshot));
-        }
+        self.emit_snapshot_locked(&mut state);
     }
 
     fn update_metadata(&self, id: &TaskId, update: impl FnOnce(&mut TaskRecord)) {
-        {
-            let mut state = self.state.write().expect("state poisoned");
-            let Some(entry) = state.tasks.get_mut(id) else {
-                return;
-            };
-            update(&mut entry.record);
-            entry.record.updated_at_ms = now_ms();
-            let _ = self.storage.save_task(&entry.record);
-        }
-        self.broadcast_snapshot();
+        let mut state = self.state.write().expect("state poisoned");
+        let Some(entry) = state.tasks.get_mut(id) else {
+            return;
+        };
+        update(&mut entry.record);
+        entry.record.updated_at_ms = now_ms();
+        let _ = self.storage.save_task(&entry.record);
+        self.emit_snapshot_locked(&mut state);
     }
 
     // Hold the read guard through commit so a late checkpoint cannot resurrect a removed
@@ -273,6 +270,12 @@ pub(super) async fn scheduler_loop(
                     let _ = inner.storage.save_task(&entry.record);
                     launch.push((entry.record.clone(), config, rt, cancel_rx));
                 }
+                for (record, _, _, _) in &launch {
+                    state.emit(EngineEvent::TaskStarted(record.id.clone()));
+                }
+                if !launch.is_empty() {
+                    inner.emit_snapshot_locked(&mut state);
+                }
                 (false, launch)
             }
         };
@@ -282,10 +285,8 @@ pub(super) async fn scheduler_loop(
         if !to_launch.is_empty() {
             inner.active_notify.notify_one();
             for (record, config, rt, cancel_rx) in to_launch {
-                inner.broadcast(EngineEvent::TaskStarted(record.id.clone()));
                 running.spawn(run_task(Arc::clone(&inner), record, config, rt, cancel_rx));
             }
-            inner.broadcast_snapshot();
         }
         tokio::select! {
             biased;
@@ -496,6 +497,7 @@ fn handle_task_finished(
         let action = std::mem::take(&mut state.post_complete_action);
         state.emit(EngineEvent::AllTasksFinished { action });
     }
+    inner.emit_snapshot_locked(&mut state);
     drop(state);
     if let Some(deadline) = retry_at {
         // A one-shot wakeup must not hold the database open across shutdown.
@@ -539,7 +541,6 @@ fn handle_task_finished(
             }
         });
     }
-    inner.broadcast_snapshot();
     inner.schedule_notify.notify_one();
 }
 
